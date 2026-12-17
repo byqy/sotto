@@ -27,7 +27,7 @@ func TestBackupRoundTrip(t *testing.T) {
 	cfg.Services = append(cfg.Services, Service{ID: "openai-relay", Provider: "openai-compatible", Name: "Relay", ServiceOptions: ServiceOptions{BaseURL: "https://relay.example/v1", Model: "custom"}})
 	cfg.Services = cfg.Services.WithEnabled("openai-relay")
 	cfg.Services.Find("openai-relay").Manual = true
-	cfg.Services.Find("openai-relay").Prompt = PromptSettings{Mode: Custom, Translate: "Keep code unchanged", Polish: "Formal", Summarize: "Brief", Custom: "Explain {{text}} in {{target}}"}
+	cfg.Services.Find("openai-relay").Prompt = PromptSettings{Mode: Custom, Translate: "Keep <code> & whitespace", Polish: "Formal", Summarize: "Brief", Custom: "Explain {{text}} in {{target}}"}
 	cfg = Normalize(cfg)
 	const password = "备份密码六位"
 	const secret = "synthetic-service-credential"
@@ -42,7 +42,7 @@ func TestBackupRoundTrip(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "preferences."+BackupExtension)
-			if err := SaveBackup(path, cfg, BackupAll, tc.credentials, tc.password, "test"); err != nil {
+			if err := SaveBackup(path, cfg, BackupSelection{Sections: BackupAll, Credentials: tc.password != ""}, tc.credentials, tc.password, "test"); err != nil {
 				t.Fatal(err)
 			}
 			raw, err := os.ReadFile(path)
@@ -68,9 +68,15 @@ func TestBackupRoundTrip(t *testing.T) {
 				t.Fatalf("backup round trip did not preserve settings and credentials: %v", err)
 			}
 			if tc.password == "" {
+				if file.Encrypted() {
+					t.Fatal("ordinary backup was encrypted")
+				}
 				return
 			}
-			if _, err := file.Decode("incorrect password"); err == nil {
+			if file.Settings != nil || bytes.Contains(raw, []byte(password)) || bytes.Contains(raw, []byte("relay.example")) || bytes.Contains(raw, []byte("Keep")) {
+				t.Fatal("encrypted file exposed password or settings")
+			}
+			if _, err := file.Decode("incorrect password"); !errors.Is(err, ErrBackupUnlock) {
 				t.Fatal("opened encrypted backup with a wrong password")
 			}
 			if file.Platform == "windows" {
@@ -99,7 +105,7 @@ func TestBackupRequiresSourcePlatform(t *testing.T) {
 	// Reject incomplete headers before offering a password or choosing shortcut defaults.
 	path := filepath.Join(t.TempDir(), "missing-platform.sotto-backup")
 	for _, password := range []string{"", "sample"} {
-		if err := SaveBackup(path, Default(), BackupAll, nil, password, "test"); err != nil {
+		if err := SaveBackup(path, Default(), BackupSelection{Sections: BackupAll, Credentials: password != ""}, nil, password, "test"); err != nil {
 			t.Fatal(err)
 		}
 		data, err := os.ReadFile(path)
@@ -131,11 +137,16 @@ func TestBackupRequiresSourcePlatform(t *testing.T) {
 
 func TestBackupRejectsInvalidFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "preferences."+BackupExtension)
-	if err := SaveBackup(path, Default(), BackupAll, map[string]string{"openai-key": "secret"}, "", "test"); err == nil {
-		t.Fatal("accepted an unencrypted backup with credentials")
+	if err := SaveBackup(path, Default(), BackupSelection{Sections: BackupPreferences, Credentials: true}, map[string]string{"openai-key": "secret"}, "password", "test"); err == nil {
+		t.Fatal("included credentials without a service section")
 	}
-	if err := SaveBackup(path, Default(), BackupAll, nil, "只有五个字", "test"); err == nil {
-		t.Fatal("accepted a five-character backup password")
+	if err := SaveBackup(path, Default(), BackupSelection{Sections: BackupServices}, map[string]string{"openai-key": "secret"}, "", "test"); err == nil {
+		t.Fatal("accepted credentials in an unencrypted backup")
+	}
+	for _, password := range []string{"", "只有五个字"} {
+		if err := SaveBackup(path, Default(), BackupSelection{Sections: BackupServices, Credentials: true}, nil, password, "test"); err == nil {
+			t.Fatal("accepted missing or short password")
+		}
 	}
 	for _, data := range []string{
 		`{"targetLanguage":"ja"}`,
@@ -294,7 +305,7 @@ func TestPlainBackupReturnsIndependentSettings(t *testing.T) {
 	cfg := Default()
 	cfg.Services.Find("openai").Prompt.Translate = "original"
 	path := filepath.Join(t.TempDir(), "saved.sotto-backup")
-	if err := SaveBackup(path, cfg, BackupAll, nil, "", "test"); err != nil {
+	if err := SaveBackup(path, cfg, BackupSelection{Sections: BackupAll}, nil, "", "test"); err != nil {
 		t.Fatal(err)
 	}
 	file, err := OpenBackup(path)
@@ -336,15 +347,15 @@ func TestInvalidPromptOnlyBlocksAffectedServiceAndRestore(t *testing.T) {
 	if _, err := decodeBackupSettings(1, data); err == nil {
 		t.Fatal("invalid custom prompt accepted for restore")
 	}
-	if _, _, err := (BackupData{Settings: got, Sections: BackupAll}).StagePreviousSettings(t.TempDir(), "test"); err == nil {
+	if _, err := StagePreviousSettings(t.TempDir(), got, "test"); err == nil {
 		t.Fatal("staged an unrestorable snapshot")
 	}
 	// A failed export must leave the previous recovery point usable.
 	backup := filepath.Join(t.TempDir(), "previous."+BackupExtension)
-	if err := SaveBackup(backup, Default(), BackupAll, nil, "", "test"); err != nil {
+	if err := SaveBackup(backup, Default(), BackupSelection{Sections: BackupAll}, nil, "", "test"); err != nil {
 		t.Fatal(err)
 	}
-	if err := SaveBackup(backup, got, BackupAll, nil, "", "test"); err == nil {
+	if err := SaveBackup(backup, got, BackupSelection{Sections: BackupAll}, nil, "", "test"); err == nil {
 		t.Fatal("exported an unrestorable backup")
 	}
 	if _, err := OpenBackup(backup); err != nil {

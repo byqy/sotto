@@ -29,7 +29,7 @@ const (
 )
 
 // BackupFile holds the selected document so the file cannot change between
-// the password prompt, preview and restore.
+// unlocking, preview and restore.
 type BackupFile struct {
 	plain      *BackupData
 	Format     string          `json:"format"`
@@ -76,24 +76,26 @@ func ValidBackupPassword(password string) bool {
 
 // StagePreviousSettings keeps the prior recovery point intact until restore commits.
 // If promotion fails the staged file is itself a usable, settings-only backup.
-func (b BackupData) StagePreviousSettings(dir, appVersion string) (string, [32]byte, error) {
-	file, err := b.newBackup(appVersion)
+func StagePreviousSettings(dir string, previous Settings, appVersion string) (string, error) {
+	file, err := (BackupData{Settings: previous, Sections: BackupAll}).newBackup(appVersion)
 	if err != nil {
-		return "", [32]byte{}, err
+		return "", err
 	}
 	data, err := file.marshal()
 	if err != nil {
-		return "", [32]byte{}, err
+		return "", err
 	}
-	path, err := stageFile(dir, "settings-before-restore-*."+BackupExtension, data)
-	return path, sha256.Sum256(data), err
+	return stageFile(dir, "settings-before-restore-*."+BackupExtension, data)
 }
 
-func SaveBackup(path string, cfg Settings, scope BackupScope, credentials map[string]string, password, appVersion string) error {
+func SaveBackup(path string, cfg Settings, selection BackupSelection, credentials map[string]string, password, appVersion string) error {
 	if !strings.EqualFold(filepath.Ext(path), "."+BackupExtension) {
 		return usermessage.New("请选择 .sotto-backup 文件")
 	}
-	file, err := (BackupData{Settings: cfg, Sections: scope}).newBackup(appVersion)
+	if !selection.Valid() || selection.Credentials != (password != "") || (!selection.Credentials && len(credentials) != 0) {
+		return usermessage.New("请检查要备份的设置、服务凭证和密码")
+	}
+	file, err := (BackupData{Settings: cfg, Sections: selection.Sections}).newBackup(appVersion)
 	if err != nil {
 		return err
 	}
@@ -114,14 +116,15 @@ func SaveBackup(path string, cfg Settings, scope BackupScope, credentials map[st
 		}
 		file.Settings = nil
 		file.Ciphertext = aead.Seal(nil, nil, data, file.associatedData())
-	} else if len(credentials) != 0 {
-		return usermessage.New("包含服务凭证的备份必须加密")
 	}
 	data, err := file.marshal()
 	if err != nil {
 		return err
 	}
-	return writeSettingsFile(path, data)
+	if err := writeSettingsFile(path, data); err != nil {
+		return fmt.Errorf("save backup: %w", err)
+	}
+	return nil
 }
 
 func (file *BackupFile) marshal() ([]byte, error) {
@@ -136,16 +139,6 @@ func (file *BackupFile) marshal() ([]byte, error) {
 }
 
 func OpenBackup(path string) (*BackupFile, error) {
-	return openBackup(path, nil)
-}
-
-// Only the local undo workflow may resolve an engine reference against the
-// current list or ask the keyring to verify a removed account's binding.
-func OpenPreviousBackup(path string, local OCRSettings) (*BackupFile, error) {
-	return openBackup(path, &local)
-}
-
-func openBackup(path string, local *OCRSettings) (*BackupFile, error) {
 	info, err := os.Stat(path)
 	if err != nil {
 		return nil, fmt.Errorf("stat backup file: %w", err)
@@ -183,17 +176,6 @@ func openBackup(path string, local *OCRSettings) (*BackupFile, error) {
 		cfg, err := decodeSections(file.Version, file.Settings)
 		if err != nil {
 			return nil, fmt.Errorf("decode backup settings: %w", err)
-		}
-		if local != nil {
-			cfg.RecoveryID = sha256.Sum256(data)
-			if cfg.engineRef != "" {
-				cfg.Settings.OCR.Engine = cfg.engineRef
-				if s, ok := local.Find(cfg.engineRef); ok {
-					cfg.Settings.OCR.Services = []OCRService{s}
-				} else {
-					cfg.ocrErr = usermessage.New("原文字识别服务已移除")
-				}
-			}
 		}
 		file.plain = &cfg
 	}
@@ -237,30 +219,6 @@ func decodeBackupSettings(version int, data []byte) (Settings, error) {
 		return Settings{}, err
 	}
 	return b.Settings, b.Validate(b.Sections)
-}
-
-func readBackupDocument(version int, data []byte) (Settings, error) {
-	// A v1 backup always contained services. A v2 backup may omit them.
-	cfg := Default()
-	cfg.SchemaVersion = 0
-	if version == 1 {
-		cfg.Services = nil
-	}
-	if err := jsonv2.Unmarshal(data, (*settingsDocument)(&cfg)); err != nil {
-		return Settings{}, usermessage.Explain(err, "备份中的设置格式无效，请选择其他备份")
-	}
-	if cfg.SchemaVersion != schemaVersion {
-		return Settings{}, usermessage.New("不支持此设置版本，请检查备份或升级 Sotto")
-	}
-	if version == 1 && cfg.Services == nil {
-		return Settings{}, usermessage.New("备份缺少翻译服务列表")
-	}
-	// Keep the in-memory empty list consistent with settings.json, where
-	// empty OCR lists are omitted. The backup tracks presence separately.
-	if len(cfg.OCR.Services) == 0 {
-		cfg.OCR.Services = nil
-	}
-	return cfg, nil
 }
 
 // Check the original addresses before normalization can fill in defaults.

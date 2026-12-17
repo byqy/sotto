@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"slices"
 	"strings"
@@ -18,7 +19,6 @@ import (
 	"sotto/internal/config"
 	"sotto/internal/hotkey"
 	"sotto/internal/keys"
-	"sotto/internal/ui/settings"
 	"sotto/internal/ui/shared"
 	"sotto/internal/usermessage"
 )
@@ -46,8 +46,8 @@ func (a *application) backupParent(ctx context.Context) *mygo.Window {
 }
 
 func (a *application) exportSettingsBackup(ctx context.Context, selection config.BackupSelection, password string) (string, error) {
-	if !selection.Valid() || (selection.Credentials != 0) != (password != "") {
-		return "", usermessage.New("请检查备份范围和密码")
+	if !selection.Valid() {
+		return "", usermessage.New("请选择要备份的设置")
 	}
 	parent := a.backupParent(ctx)
 	if parent == nil {
@@ -64,49 +64,53 @@ func (a *application) exportSettingsBackup(ctx context.Context, selection config
 	if err != nil || path == "" || ctx.Err() != nil {
 		return "", err
 	}
+	return a.saveSettingsBackup(ctx, path, selection, password)
+}
+
+// Read settings and their credentials under the same lock. File I/O and
+// password derivation must not block subsequent configuration changes.
+func (a *application) backupSnapshot(selection config.BackupSelection) (config.Settings, map[string]string, error) {
 	a.configWriteMu.Lock()
+	defer a.configWriteMu.Unlock()
 	cfg := a.settings()
-	var credentials map[string]string
-	groups := keys.BackupKeysFor(cfg, selection.Credentials)
-	if password != "" {
-		names := slices.Sorted(maps.Keys(groups))
-		current := a.keys.Snapshot(names)
-		if readErr := current.Err(names...); readErr != nil {
-			err = backupReadError(cfg, config.Settings{}, current, readErr)
-		}
-		credentials = make(map[string]string)
-		for _, name := range names {
-			if value := current.Get(name); value != "" {
-				credentials[name] = value
-			}
+	if !selection.Credentials {
+		return cfg, nil, nil
+	}
+	names := slices.Sorted(maps.Keys(keys.BackupKeysFor(cfg, selection.Sections)))
+	current := a.keys.Snapshot(names)
+	if err := current.Err(); err != nil {
+		return config.Settings{}, nil, backupReadError(cfg, current, err)
+	}
+	credentials := make(map[string]string)
+	for _, name := range names {
+		if value := current.Get(name); value != "" {
+			credentials[name] = value
 		}
 	}
-	a.configWriteMu.Unlock()
+	return cfg, credentials, nil
+}
+
+func (a *application) saveSettingsBackup(ctx context.Context, path string, selection config.BackupSelection, password string) (string, error) {
+	cfg, credentials, err := a.backupSnapshot(selection)
 	if err != nil {
 		return "", err
 	}
 	if ctx.Err() != nil {
 		return "", nil
 	}
-	if err := config.SaveBackup(path, cfg, selection.Sections, credentials, password, mygo.App.Version()); err != nil {
+	if err := config.SaveBackup(path, cfg, selection, credentials, password, mygo.App.Version()); err != nil {
 		return "", fmt.Errorf("export settings backup: %w", err)
 	}
-	if password == "" {
+	if !selection.Credentials {
 		return "备份已保存，不含服务凭证", nil
 	}
-	if count := incompleteAccounts(cfg, selection.Credentials, credentials); count > 0 {
-		return fmt.Sprintf("备份已加密保存，%d 个服务的凭证不完整，恢复后可能需要补全", count), nil
+	if len(credentials) == 0 {
+		return "已加密保存设置，未找到可备份的服务凭证", nil
 	}
-	present := groups.Present(credentials)
-	switch selection.Credentials &^ present {
-	case config.BackupServices:
-		return "备份已加密保存，未找到翻译服务凭证", nil
-	case config.BackupOCR:
-		return "备份已加密保存，未找到文字识别凭证", nil
-	case config.BackupKeyGroups:
-		return "备份已加密保存，未找到任何服务凭证", nil
+	if count := countIncompleteAccounts(cfg, selection.Sections, credentials); count > 0 {
+		return fmt.Sprintf("备份已加密保存，%d 个服务需要补全凭证", count), nil
 	}
-	return "备份和所选服务凭证已加密保存", nil
+	return "备份已加密保存", nil
 }
 
 func (a *application) openSettingsBackup(ctx context.Context) (*config.BackupFile, error) {
@@ -130,7 +134,7 @@ func (a *application) previousBackup(ctx context.Context) (*config.BackupFile, e
 	if a.cfgPath == "" {
 		return nil, errSettingsReadOnly
 	}
-	file, err := config.OpenPreviousBackup(filepath.Join(filepath.Dir(a.cfgPath), previousSettingsBackup), a.settings().OCR)
+	file, err := config.OpenBackup(filepath.Join(filepath.Dir(a.cfgPath), previousSettingsBackup))
 	if err != nil {
 		return nil, usermessage.Explain(err, "无法读取自动备份，请重新打开设置或选择其他备份")
 	}
@@ -141,9 +145,9 @@ func (a *application) previousBackup(ctx context.Context) (*config.BackupFile, e
 }
 
 type backupChoices struct {
-	scope           config.BackupScope
-	replaceServices bool
-	replace         map[string]bool
+	scope       config.BackupScope
+	keepHotkeys bool
+	replace     map[string]bool
 }
 
 type backupCredentialConflicts []string
@@ -160,50 +164,57 @@ func (a *application) restoreSettingsBackup(ctx context.Context, data config.Bac
 	if err := data.Validate(selection.Sections); err != nil {
 		return "", err
 	}
-	cfg := data.Settings
-	allowed := keys.BackupKeysFor(cfg, data.Sections)
-	credentials := make(map[string]string)
-	for name, value := range data.Credentials {
-		group, ok := allowed[name]
-		if selection.Credentials == 0 || (ok && !selection.Credentials.Has(group)) {
-			continue
+	if !selection.Credentials {
+		data.Credentials = nil
+	} else if len(data.Credentials) > 0 {
+		// The restore pass only visits selected accounts. Validate names against
+		// the whole file so an unselected section is not mistaken for an unknown key.
+		allowed := keys.BackupKeysFor(data.Settings, data.Sections)
+		for name, value := range data.Credentials {
+			group, ok := allowed[name]
+			if !ok || (selection.Sections.Has(group) && strings.TrimSpace(value) == "") {
+				return "", usermessage.New("备份包含无效的服务凭证")
+			}
 		}
-		if !ok || strings.TrimSpace(value) == "" {
-			return "", usermessage.New("备份包含无效的服务凭证")
-		}
-		credentials[name] = value
 	}
-	data.Credentials = credentials
-	choices := backupChoices{scope: selection.Sections, replaceServices: selection.ReplaceServices, replace: make(map[string]bool)}
+	choices := backupChoices{scope: selection.Sections, keepHotkeys: selection.KeepHotkeys, replace: make(map[string]bool)}
 	for ctx.Err() == nil {
 		result, err := a.commitSettingsBackup(ctx, data, choices)
 		var conflicts backupCredentialConflicts
 		if !errors.As(err, &conflicts) {
 			return result, err
 		}
+		parent := a.backupParent(ctx)
+		if parent == nil {
+			return "", nil
+		}
+		reply, err := mygo.Dialog.Message(mygo.MessageOptions{
+			Parent: parent, Type: mygo.MessageWarning, Title: "服务凭证冲突",
+			Message:      "要覆盖以下服务的本机凭证吗？",
+			Detail:       backupConflictPrompt(a.settings(), data.Settings, conflicts),
+			Buttons:      []string{"保留本机凭证", "覆盖已有凭证", "取消恢复"},
+			CancelButton: 2, DestructiveButtons: []int{1},
+		})
+		if err != nil || (reply.Button != 0 && reply.Button != 1) {
+			return "", err
+		}
+		// Never apply a choice to a new conflict discovered after the dialog.
 		for _, id := range conflicts {
-			parent := a.backupParent(ctx)
-			if parent == nil {
-				return "", nil
-			}
-			name, detail := backupConflictPrompt(a.settings(), cfg, id)
-			reply, err := mygo.Dialog.Message(mygo.MessageOptions{
-				Parent: parent, Type: mygo.MessageWarning, Title: "服务凭证冲突",
-				Message:      "要覆盖「" + name + "」的本机凭证吗？",
-				Detail:       detail,
-				Buttons:      []string{"保留本机凭证", "覆盖已有凭证", "取消恢复"},
-				CancelButton: 2, DestructiveButtons: []int{1},
-			})
-			if err != nil || (reply.Button != 0 && reply.Button != 1) {
-				return "", err
-			}
 			choices.replace[id] = reply.Button == 1
 		}
 	}
 	return "", nil
 }
 
-func backupConflictPrompt(local, incoming config.Settings, id string) (string, string) {
+func backupConflictPrompt(local, incoming config.Settings, ids []string) string {
+	details := make([]string, 0, len(ids))
+	for _, id := range ids {
+		details = append(details, backupConflictAccount(local, incoming, id))
+	}
+	return strings.Join(details, "\n") + "\n\n保留本机凭证时，地址不同的服务需重新配置凭证\n覆盖后，自动备份无法找回原凭证"
+}
+
+func backupConflictAccount(local, incoming config.Settings, id string) string {
 	name := shared.ServiceDisplayName(incoming.Services, id)
 	var before, after string
 	if service, ok := incoming.OCR.Find(id); ok {
@@ -223,15 +234,14 @@ func backupConflictPrompt(local, incoming config.Settings, id string) (string, s
 			}
 		}
 	}
-	const warning = "原凭证无法从自动备份中找回。"
 	if after == "" {
-		return name, "保留将继续使用本机凭证，覆盖将改用备份中的整组凭证。" + warning
+		return name
 	}
 	before, after = backupDisplayAddress(before), backupDisplayAddress(after)
 	if before == after {
 		after += "（隐藏的地址信息不同）"
 	}
-	return name, fmt.Sprintf("本机地址　%s\n备份地址　%s\n\n保留本机凭证时，导入的服务需单独配置凭证。覆盖将改用备份中的地址和凭证，%s", before, after, warning)
+	return fmt.Sprintf("%s\n本机地址　%s\n备份地址　%s", name, before, after)
 }
 
 func backupDisplayAddress(raw string) string {
@@ -254,50 +264,44 @@ func (a *application) commitSettingsBackup(ctx context.Context, data config.Back
 	if scope == 0 || scope&^config.BackupAll != 0 || scope&^data.Sections != 0 {
 		return "", usermessage.New("请选择要恢复的功能")
 	}
-	if scope.Has(config.BackupHotkeys) {
-		data.Settings.Hotkeys = canonicalHotkeys(data.Settings.Hotkeys)
+	cfg, err := data.Apply(previous, scope)
+	if err != nil {
+		return "", err
 	}
-	cfg := data.Apply(previous, scope)
+	if scope.Has(config.BackupPreferences) && data.HasHotkeys() {
+		if choices.keepHotkeys {
+			cfg.Hotkeys = previous.Hotkeys
+		} else {
+			// Canonicalize only imported shortcuts. Older backups may omit actions.
+			cfg.Hotkeys = canonicalHotkeys(cfg.Hotkeys)
+		}
+	}
 	creds, err := a.backupCredentials(previous, data, choices)
 	if err != nil {
 		return "", err
 	}
 	var pending []string
 	if scope.Has(config.BackupServices) {
-		cfg.Services, pending = restoreServices(previous.Services, cfg, creds, choices.replaceServices)
+		cfg.Services, pending = restoreServices(previous.Services, cfg, creds)
 	}
 	notice := ""
 	if scope.Has(config.BackupOCR) && data.HasOCRServices() {
+		_, online := cfg.OCR.Find(cfg.OCR.Engine)
 		var missing []string
-		cfg.OCR, missing = restoreOCR(previous.OCR, data, creds, choices.replaceServices)
+		cfg.OCR, missing = restoreOCR(previous.OCR, cfg.OCR, data.HasOCREngine(), creds)
 		pending = append(pending, missing...)
-		requested := previous.OCR
-		if data.HasOCREngine() {
-			requested = data.Settings.OCR
-		}
-		if _, online := requested.Find(requested.Engine); online && cfg.OCR.Engine == config.Default().OCR.Engine {
+		if online && cfg.OCR.Engine == config.Default().OCR.Engine {
 			notice = "，已改用本机文字识别"
 		}
 	}
-	if scope.Has(config.BackupOCR) && data.HasOCREngine() && !data.HasOCRServices() && strings.HasPrefix(cfg.OCR.Engine, "ocr-") {
-		target, exists := previous.OCR.Find(cfg.OCR.Engine)
-		shown, _ := data.Settings.OCR.Find(cfg.OCR.Engine)
-		if !exists || target != shown {
-			return "", usermessage.New("原文字识别服务已更改或移除，请重新选择引擎")
-		}
-		if _, err := a.ocrCredentials(ctx, settings.OCREdit{Service: target}); err != nil {
-			return "", err
-		}
-	}
-	// Repeating an import must not overwrite the user's only undo point.
-	undo := scope.Undo(previous, cfg)
 	if len(creds.incomplete) > 0 {
 		notice += "，" + strings.Join(creds.incomplete, "、") + " 的备份凭证不完整，已保留本机凭证"
 	}
 	if len(pending) > 0 {
 		notice += "，请补全凭证后启用 " + strings.Join(pending, "、")
 	}
-	if undo.Sections == 0 {
+	// Repeating an import must not overwrite the only recovery point.
+	if reflect.DeepEqual(previous, cfg) {
 		// Credential-only changes cannot be undone by a settings snapshot.
 		if len(creds.writes) == 0 {
 			return "本机设置未变" + notice, nil
@@ -311,17 +315,15 @@ func (a *application) commitSettingsBackup(ctx context.Context, data config.Back
 		return "已恢复服务凭证" + notice, nil
 	}
 	var staged string
-	var snapshot [32]byte
 	err = a.commitBackupHotkeys(&cfg, previous.Hotkeys, func() error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		var err error
-		staged, snapshot, err = undo.StagePreviousSettings(filepath.Dir(a.cfgPath), mygo.App.Version())
+		staged, err = config.StagePreviousSettings(filepath.Dir(a.cfgPath), previous, mygo.App.Version())
 		if err != nil {
 			return usermessage.Explain(err, usermessage.Format("无法保存当前设置，已取消恢复", err))
 		}
-		creds.rememberBindings(snapshot, previous, cfg, undo.Sections)
 		return a.writeCredentials(creds.original, creds.writes, func() error { return a.persistSettings(cfg) })
 	})
 	if err != nil {
@@ -378,7 +380,7 @@ func (a *application) commitBackupHotkeys(cfg *config.Settings, previous config.
 		}
 		parsed, err := hotkey.Parse(value, runtime.GOOS)
 		if err != nil {
-			return usermessage.Explain(err, fmt.Sprintf("%s快捷键不适用于本机，请取消勾选「快捷键」后重试", hotkeyLabels[action]))
+			return usermessage.Explain(err, fmt.Sprintf("%s快捷键不适用于本机，请勾选「保留本机快捷键」后重试", hotkeyLabels[action]))
 		}
 		if err := checkHotkeyConflict(cfg.Hotkeys, action, parsed.String()); err != nil {
 			return err
@@ -387,7 +389,7 @@ func (a *application) commitBackupHotkeys(cfg *config.Settings, previous config.
 	}
 	return commitHotkeys(old, desired, func(value string) error {
 		if err := a.shortcutBackend.Register(value, a.onShortcut(value)); err != nil {
-			return usermessage.Explain(err, "快捷键注册失败，请取消勾选「快捷键」后重试")
+			return usermessage.Explain(err, "快捷键注册失败，请勾选「保留本机快捷键」后重试")
 		}
 		return nil
 	}, a.shortcutBackend.Unregister, persist, func(active map[string]string) {

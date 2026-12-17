@@ -103,11 +103,11 @@ If the buttons overlap, turn off Sotto’s selection button in **Settings → Tr
 
 ## Back up and restore settings
 
-Go to **Settings → General → Settings Backup** to choose which features to back up or restore from a `.sotto-backup` file.
+In **Settings → General → Settings Backup**, choose which app preferences, translation services, and OCR settings to back up or restore.
 
-- **Backups** exclude service credentials by default. To transfer credentials, select them and set a password. Translation history and local dictionaries stay on the device.
-- **Restore** keeps local-only services by default and leaves shortcuts unchecked when switching between Windows and macOS.
-- **Restore This Backup** lets you undo the last settings restore. The automatic backup excludes credentials and cannot recover overwritten keys.
+Backups exclude credentials by default. If you select **Include service credentials**, set a password to encrypt the entire file and keep it safe.
+
+Before replacing the selected settings, Sotto automatically backs up your current settings without credentials. Services with missing credentials are flagged for setup.
 
 ## Download & Installation
 

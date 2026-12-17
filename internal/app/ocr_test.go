@@ -92,11 +92,11 @@ func TestOCRBackupEndpoint(t *testing.T) {
 	if _, err := a.commitSettingsBackup(t.Context(), fullBackup(next, nil), backupChoices{scope: config.BackupAll}); err != nil {
 		t.Fatal(err)
 	}
-	if a.cfg.OCR.Engine != config.Default().OCR.Engine || a.cfg.OCR.Services[0] != s {
+	if a.cfg.OCR.Engine != config.Default().OCR.Engine || len(a.cfg.OCR.Services) != 1 || a.cfg.OCR.Services[0].ID == s.ID || a.cfg.OCR.Services[0].BaseURL != edit.Service.BaseURL {
 		t.Fatal("unsafe plain restore")
 	}
 	// After repair, a repeat import should select the isolated service.
-	alias := a.cfg.OCR.Services[1]
+	alias := a.cfg.OCR.Services[0]
 	k.values[keys.ForOCR(alias)[0]] = "repaired"
 	if _, err := a.commitSettingsBackup(t.Context(), fullBackup(next, nil), backupChoices{scope: config.BackupOCR}); err != nil || a.cfg.OCR.Engine != alias.ID {
 		t.Fatalf("lost the repaired engine on reimport: %v", err)
@@ -113,8 +113,8 @@ func TestOCRBackupEndpoint(t *testing.T) {
 	if a.cfg.OCR.Engine != s.ID || a.cfg.OCR.Services[0] != edit.Service || k.values[key] != "new-key" {
 		t.Fatal("approved backup did not restore endpoint with key")
 	}
-	if repaired, ok := a.cfg.OCR.Find(alias.ID); !ok || repaired != alias || k.values[keys.ForOCR(alias)[0]] != "repaired" {
-		t.Fatal("merge removed a repaired local account")
+	if _, ok := a.cfg.OCR.Find(alias.ID); ok || k.values[keys.ForOCR(alias)[0]] != "repaired" {
+		t.Fatal("replacement retained an extra row or deleted its credentials")
 	}
 }
 
@@ -141,9 +141,9 @@ func TestRestoreSelectedOCR(t *testing.T) {
 	k.values[names[0]] = "incomplete"
 	restore(data, local)
 	delete(k.values, names[0])
-	choice.Credentials = config.BackupOCR
+	choice.Credentials = true
 	restore(data, s.ID)
-	choice.Credentials = 0
+	choice.Credentials = false
 	restore(fullBackup(config.Default(), nil), local)
 	file, err := a.previousBackup(t.Context())
 	if err != nil {
@@ -153,7 +153,6 @@ func TestRestoreSelectedOCR(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	choice.ReplaceServices = true
 	restore(undo, s.ID)
 	if len(k.writes) != 2 {
 		t.Fatal("undo rewrote matching local credentials")

@@ -585,7 +585,6 @@ func Normalize(s Settings) Settings {
 	if item, ok := s.OCR.Find(s.OCR.Engine); !ok || item.Validate() != nil {
 		s.OCR.Engine = ocrEngineFor(runtime.GOOS, s.OCR.Engine)
 	}
-	s.Appearance.BodyFontSize = NormalizeBodyFontSize(s.Appearance.BodyFontSize)
 	switch s.History.RetentionDays {
 	case 0, 7, 14, 30:
 	default:
@@ -611,6 +610,12 @@ func Normalize(s Settings) Settings {
 			s.Services = append(s.Services, defaultService(id))
 		}
 	}
+	s.normalizePreferences()
+	return s
+}
+
+func (s *Settings) normalizePreferences() {
+	s.Appearance.BodyFontSize = NormalizeBodyFontSize(s.Appearance.BodyFontSize)
 	t := &s.Translation
 	t.Instructions = strings.TrimSpace(t.Instructions)
 	if t.DisplayMode != ModeMinimal {
@@ -629,7 +634,6 @@ func Normalize(s Settings) Settings {
 	if t.CopyFormats == nil {
 		t.CopyFormats = slices.Clone(naming.Styles)
 	}
-	return s
 }
 
 func defaultHotkeys(goos string) HotkeySettings {

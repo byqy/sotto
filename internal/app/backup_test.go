@@ -44,7 +44,7 @@ func TestRestoreBackupHotkeyDefault(t *testing.T) {
 		{"windows", "darwin", true}, {"darwin", "windows", true},
 		{"windows", "windows", false}, {"darwin", "darwin", false},
 	} {
-		if keep := !config.BackupAll.DefaultRestore(tc.source, tc.target).Has(config.BackupHotkeys); keep != tc.keep {
+		if keep := fullBackup(config.Default(), nil).DefaultRestore(tc.source, tc.target, 0).KeepHotkeys; keep != tc.keep {
 			t.Errorf("%s to %s: keep shortcuts = %t", tc.source, tc.target, keep)
 		}
 	}
@@ -114,7 +114,7 @@ func TestRestoreBackupRollsBackCredentialsAndHotkeys(t *testing.T) {
 	last := current
 	last.Translation.TargetLanguage = "fr"
 	recoveryPath := filepath.Join(dir, previousSettingsBackup)
-	if err := config.SaveBackup(recoveryPath, last, config.BackupAll, nil, "", "test"); err != nil {
+	if err := config.SaveBackup(recoveryPath, last, config.BackupSelection{Sections: config.BackupAll}, nil, "", "test"); err != nil {
 		t.Fatal(err)
 	}
 	blockedPath := filepath.Join(dir, "settings.json")
@@ -249,12 +249,46 @@ func TestRestoreKeepLocalHotkeys(t *testing.T) {
 	local.Hotkeys.Panel = ""
 	imported.Translation.TargetLanguage = "ja"
 	a := &application{cfg: local, cfgPath: filepath.Join(t.TempDir(), "settings.json"), bubbles: bubble.NewManager(nil, bubble.Actions{})}
-	if _, err := a.commitSettingsBackup(t.Context(), fullBackup(imported, nil), backupChoices{scope: config.BackupAll &^ config.BackupHotkeys}); err != nil {
+	if _, err := a.commitSettingsBackup(t.Context(), fullBackup(imported, nil), backupChoices{scope: config.BackupAll, keepHotkeys: true}); err != nil {
 		t.Fatal(err)
 	}
 	saved, err := config.Load(a.cfgPath)
 	if err != nil || saved.Translation.TargetLanguage != "ja" || saved.Hotkeys != local.Hotkeys {
 		t.Fatalf("restore changed local bindings: %+v (%v)", saved.Hotkeys, err)
+	}
+}
+
+func TestSettingsOnlyBackupReusesLocalCredentials(t *testing.T) {
+	// #156: an ordinary update should restore configured services without
+	// requiring credentials in the file or modifying the system keyring.
+	a, store := ocrApp(t)
+	relay := config.NewOpenAICompatibleService(config.NewOpenAICompatibleID())
+	relay.BaseURL, relay.Model = "https://relay.example/v1", "new"
+	a.cfg.Services = append(a.cfg.Services, relay)
+	store.values[keys.OpenAIKeyFor(relay.ID)] = "local"
+	store.values[keys.DeeplKey] = "local-deepl"
+	saved := a.cfg.Clone()
+	saved.Services = saved.Services.WithEnabled(relay.ID, "deepl").Reorder(relay.ID, "deepl")
+	saved.Services.Find(relay.ID).Model = "original"
+	saved.Appearance.Theme = config.ThemeDark
+	path := filepath.Join(t.TempDir(), "update.sotto-backup")
+	if err := config.SaveBackup(path, saved, config.BackupSelection{Sections: config.BackupAll}, nil, "", "test"); err != nil {
+		t.Fatal(err)
+	}
+	file, err := config.OpenBackup(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := file.Decode("")
+	if err != nil || len(data.Credentials) != 0 {
+		t.Fatal("expected settings only", err)
+	}
+	if _, err := a.restoreSettingsBackup(t.Context(), data, config.BackupSelection{Sections: config.BackupAll}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := config.Load(a.cfgPath)
+	if err != nil || !slices.Equal(got.Services.EnabledIDs(), []string{relay.ID, "deepl"}) || got.Services[0].Model != "original" || got.Appearance.Theme != config.ThemeDark || len(store.writes) != 0 {
+		t.Fatal("settings-only restore lost preferences, services or local credentials", err)
 	}
 }
 
@@ -333,8 +367,36 @@ func TestRestoreIsolatesUnpairedCustomKey(t *testing.T) {
 	if _, err := a.commitSettingsBackup(t.Context(), fullBackup(imported, map[string]string{key: "new"}), choices); err != nil {
 		t.Fatal(err)
 	}
-	if edited := a.settings().Services.Find(alias); edited == nil || edited.Name != "Edited locally" {
-		t.Fatal("merge discarded a local edit")
+	if a.settings().Services.Find(alias) != nil || a.settings().Services.Find(id) == nil || store.values[key] != "new" {
+		t.Fatal("replacement kept an obsolete copy or failed to restore its credential")
+	}
+}
+
+func TestReplaceCustomServiceAddress(t *testing.T) {
+	// Replacing a list used to keep both versions of a custom service.
+	a, store := ocrApp(t)
+	s := config.NewOpenAICompatibleService(config.NewOpenAICompatibleID())
+	s.BaseURL, s.Model, s.Enabled = "https://before.example/v1", "test", true
+	a.cfg.Services = append(a.cfg.Services, s)
+	oldKey := keys.OpenAIKeyFor(s.ID)
+	store.values[oldKey] = "local"
+	next := a.settings().Clone()
+	next.Services.Find(s.ID).BaseURL = "https://after.example/v1"
+	sel := config.BackupSelection{Sections: config.BackupServices}
+	var isolated string
+	for range 2 {
+		if _, err := a.restoreSettingsBackup(t.Context(), fullBackup(next, nil), sel); err != nil {
+			t.Fatal(err)
+		}
+		got := a.settings().Services
+		ids := got.OpenAICompatibleIDs()
+		if len(ids) != 1 || ids[0] == s.ID || got.IsEnabled(ids[0]) || got.Find(ids[0]).BaseURL != "https://after.example/v1" || store.values[oldKey] != "local" || len(store.writes) > 0 {
+			t.Fatal("expected only the imported service, isolated from the old key")
+		}
+		if isolated != "" && isolated != ids[0] {
+			t.Fatal("repeated restore created another service identity")
+		}
+		isolated = ids[0]
 	}
 }
 
@@ -344,7 +406,8 @@ func TestRestoreRejectsInvalidCredentialsBeforeMutation(t *testing.T) {
 	path := filepath.Join(dir, "invalid.sotto-backup")
 	next := config.Default()
 	next.Translation.TargetLanguage = "ja"
-	if err := config.SaveBackup(path, next, config.BackupAll, map[string]string{"unknown-service-key": "synthetic"}, "sample", "test"); err != nil {
+	err := config.SaveBackup(path, next, config.BackupSelection{Sections: config.BackupAll, Credentials: true}, map[string]string{"unknown-service-key": "synthetic"}, "password", "test")
+	if err != nil {
 		t.Fatal(err)
 	}
 	file, err := config.OpenBackup(path)
@@ -353,11 +416,11 @@ func TestRestoreRejectsInvalidCredentialsBeforeMutation(t *testing.T) {
 	}
 	current := config.Default()
 	a := &application{cfg: current, cfgPath: filepath.Join(dir, "settings.json"), keys: &unusedKeyring{t}}
-	data, err := file.Decode("sample")
+	data, err := file.Decode("password")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.restoreSettingsBackup(t.Context(), data, config.BackupSelection{Sections: config.BackupAll, Credentials: config.BackupKeyGroups}); err == nil {
+	if _, err := a.restoreSettingsBackup(t.Context(), data, config.BackupSelection{Sections: config.BackupAll, Credentials: true}); err == nil {
 		t.Fatal("accepted an unknown key")
 	}
 	if a.settings().Translation.TargetLanguage != current.Translation.TargetLanguage {
@@ -416,26 +479,26 @@ func TestRestoreLocalEndpointRespectsExecutionPolicy(t *testing.T) {
 }
 
 func TestPartialRestoreUndo(t *testing.T) {
-	// A page-wide undo used to discard later edits even to fields that
-	// the restore hadn't changed. It must not touch other pages either.
+	// A partial restore must leave unselected services alone while saving
+	// a complete, credential-free snapshot, even on repeated imports.
 	cfg := config.Default()
 	cloud := config.NewOCRService(config.OCRBaidu)
 	cfg.OCR = config.OCRSettings{Engine: cloud.ID, Services: []config.OCRService{cloud}}
-	cfg.Services.Find("openai").Prompt = config.PromptSettings{Mode: config.Custom}
+	cfg.Services.Find("openai").Prompt = config.PromptSettings{Mode: config.Custom, Custom: "local"}
 	a := &application{cfg: cfg, cfgPath: filepath.Join(t.TempDir(), "settings.json"), keys: &unusedKeyring{t}, bubbles: bubble.NewManager(nil, bubble.Actions{})}
 	source := config.Default()
 	source.Translation.Input.StripMarkdown = true
 	source.Translation.Instructions = "unrelated"
 	source.Services.Find("openai").BaseURL = "https://other.example/v1"
 	data := config.BackupData{Settings: source, Sections: config.BackupAll, Credentials: map[string]string{keys.OpenAIKey: "fake"}}
-	selection := config.BackupSelection{Sections: config.BackupText}
+	selection := config.BackupSelection{Sections: config.BackupPreferences}
 	for range 2 {
 		if _, err := a.restoreSettingsBackup(t.Context(), data, selection); err != nil {
 			t.Fatal(err)
 		}
 	}
 	got := a.settings()
-	if !got.Translation.Input.StripMarkdown || got.OCR.Engine != cloud.ID || got.Translation.Instructions != "" || got.Services.Find("openai").Prompt.Mode != config.Custom {
+	if !got.Translation.Input.StripMarkdown || got.OCR.Engine != cloud.ID || got.Translation.Instructions != "unrelated" || got.Services.Find("openai").Prompt.Mode != config.Custom {
 		t.Fatal("changed unrelated settings")
 	}
 	f, err := a.previousBackup(t.Context())
@@ -443,11 +506,12 @@ func TestPartialRestoreUndo(t *testing.T) {
 		t.Fatal(err)
 	}
 	undo, err := f.Decode("")
-	if err != nil || undo.Sections != config.BackupText || undo.Settings.Translation.Input.StripMarkdown {
+	if err != nil || undo.Sections != config.BackupAll || undo.Settings.Translation.Input.StripMarkdown || undo.Settings.OCR.Engine != cloud.ID || undo.Settings.Services.Find("openai").Prompt.Custom != "local" || len(undo.Credentials) != 0 {
 		t.Fatal("retry lost recovery point", err)
 	}
 	got.Appearance.Theme = config.ThemeDark
 	got.Translation.Input.FlattenNewlines = true
+	got.OCR.Engine = config.Default().OCR.Engine
 	if err := a.saveSettings(got); err != nil {
 		t.Fatal(err)
 	}
@@ -455,8 +519,8 @@ func TestPartialRestoreUndo(t *testing.T) {
 		t.Fatal(err)
 	}
 	saved, err := config.Load(a.cfgPath)
-	if err != nil || saved.Appearance.Theme != config.ThemeDark || saved.Translation.Input.StripMarkdown || !saved.Translation.Input.FlattenNewlines || saved.OCR.Engine != cloud.ID {
-		t.Fatal("undo changed unrelated settings", err)
+	if err != nil || saved.Appearance.Theme != cfg.Appearance.Theme || saved.Translation.Input.StripMarkdown || saved.Translation.Input.FlattenNewlines || saved.OCR.Engine != got.OCR.Engine {
+		t.Fatal("snapshot did not replace only the selected preferences", err)
 	}
 }
 
@@ -528,14 +592,14 @@ func TestRestoreCredentialScope(t *testing.T) {
 	store := &serviceTestKeyring{values: map[string]string{keys.DeeplKey: "same"}, failRead: key}
 	a := &application{cfg: config.Default(), cfgPath: filepath.Join(t.TempDir(), "settings.json"), keys: store, bubbles: bubble.NewManager(nil, bubble.Actions{})}
 	data := config.BackupData{Sections: config.BackupAll, Settings: cfg, Credentials: map[string]string{keys.DeeplKey: "same", keys.OpenAIKey: "new", key: "ocr"}}
-	choice := config.BackupSelection{Sections: config.BackupServices, Credentials: config.BackupServices}
+	choice := config.BackupSelection{Sections: config.BackupServices, Credentials: true}
 	if _, err := a.restoreSettingsBackup(t.Context(), data, choice); err != nil {
 		t.Fatal(err)
 	}
 	if store.values[keys.OpenAIKey] != "new" || store.values[key] != "" || len(store.writes) != 1 {
 		t.Fatal("wrong credential write or false conflict")
 	}
-	choice.Credentials = config.BackupOCR
+	choice.Sections = config.BackupPreferences
 	if _, err := a.restoreSettingsBackup(t.Context(), data, choice); err == nil {
 		t.Fatal("credential selection escaped its parent")
 	}
@@ -566,8 +630,8 @@ func TestRestoreChatDestination(t *testing.T) {
 }
 
 func TestRestoreServiceListAndUndo(t *testing.T) {
-	// Merge preserves local-only services. Undo must remove the additions,
-	// and an unused OpenAI template must not create a phantom service.
+	// Replacing both lists must drop local-only rows. A repeated import
+	// must still leave the original lists in the automatic snapshot.
 	local, imported := config.Default(), config.Default()
 	local.Services.Find("openai").BaseURL = "https://local.example/v1"
 	custom := config.NewOpenAICompatibleService(config.NewOpenAICompatibleID())
@@ -588,8 +652,8 @@ func TestRestoreServiceListAndUndo(t *testing.T) {
 		}
 	}
 	got := a.settings()
-	if !slices.Equal(got.Services.OpenAICompatibleIDs(), []string{other.ID, custom.ID}) || len(got.OCR.Services) != 2 {
-		t.Fatal("merge lost or duplicated services")
+	if !slices.Equal(got.Services.OpenAICompatibleIDs(), []string{other.ID}) || !slices.Equal(got.OCR.Services, imported.OCR.Services) {
+		t.Fatal("replacement lost or duplicated services")
 	}
 	file, err := a.previousBackup(t.Context())
 	if err != nil {
@@ -599,7 +663,6 @@ func TestRestoreServiceListAndUndo(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	selection.ReplaceServices = true
 	if _, err := a.restoreSettingsBackup(t.Context(), undo, selection); err != nil {
 		t.Fatal(err)
 	}
@@ -617,8 +680,8 @@ func TestRestoreServiceListAndUndo(t *testing.T) {
 }
 
 func TestRestoreOmittedFields(t *testing.T) {
-	// A missing OCR list must not read or remove local accounts, even in
-	// replace mode. A later explicit empty list must still remove them.
+	// A missing OCR list must not read or remove local accounts.
+	// A later explicit empty list must still remove them.
 	dir := t.TempDir()
 	importFile := func(raw string) config.BackupData {
 		t.Helper()
@@ -643,7 +706,7 @@ func TestRestoreOmittedFields(t *testing.T) {
 	local.OCR.Services = []config.OCRService{config.NewOCRService(config.OCRBaidu)}
 	a := &application{cfg: local, cfgPath: filepath.Join(dir, "settings.json"), keys: &unusedKeyring{t}, bubbles: bubble.NewManager(nil, bubble.Actions{})}
 	data := importFile(`{"schemaVersion":2,"ocr":{"engine":"vision"},"translation":{"input":{"stripMarkdown":false}}}`)
-	if _, err := a.restoreSettingsBackup(t.Context(), data, config.BackupSelection{Sections: data.Sections, ReplaceServices: true}); err != nil {
+	if _, err := a.restoreSettingsBackup(t.Context(), data, config.BackupSelection{Sections: data.Sections}); err != nil {
 		t.Fatal(err)
 	}
 	got, err := config.Load(a.cfgPath)
@@ -675,7 +738,7 @@ func TestRestoreOmittedFields(t *testing.T) {
 		}
 	}
 	data = importFile(`{"schemaVersion":2,"ocr":{"services":[]}}`)
-	if _, err := a.restoreSettingsBackup(t.Context(), data, config.BackupSelection{Sections: data.Sections, ReplaceServices: true}); err != nil {
+	if _, err := a.restoreSettingsBackup(t.Context(), data, config.BackupSelection{Sections: data.Sections}); err != nil {
 		t.Fatal(err)
 	}
 	if len(a.settings().OCR.Services) != 0 {
@@ -699,7 +762,7 @@ func TestRestoreIncompleteCredentials(t *testing.T) {
 	if msg, err := a.restoreSettingsBackup(t.Context(), data, sel); err != nil || msg == "" || len(store.writes) != 0 {
 		t.Fatalf("deselected credentials caused a conflict or write: %q %v", msg, err)
 	}
-	sel.Credentials = sel.Sections
+	sel.Credentials = true
 	msg, err := a.restoreSettingsBackup(t.Context(), data, sel)
 	if err != nil || !strings.Contains(msg, "凭证不完整") || !slices.Equal(store.writes, []string{"complete"}) {
 		t.Fatalf("partial backup interrupted restore or replaced local credentials: %q %v", msg, err)
@@ -714,7 +777,7 @@ func TestBackupConflictAddresses(t *testing.T) {
 	local, incoming := config.Default(), config.Default()
 	local.Services.Find("openai").BaseURL = "https://user:secret@relay.example/old?token=secret"
 	incoming.Services.Find("openai").BaseURL = "https://relay.example/new#secret"
-	_, detail := backupConflictPrompt(local, incoming, "openai")
+	detail := backupConflictPrompt(local, incoming, []string{"openai"})
 	if !strings.Contains(detail, "https://relay.example/old") || !strings.Contains(detail, "https://relay.example/new") || strings.Contains(detail, "secret") || strings.Contains(detail, "user:") {
 		t.Fatalf("misleading or sensitive address in prompt: %q", detail)
 	}
@@ -723,25 +786,24 @@ func TestBackupConflictAddresses(t *testing.T) {
 	local.OCR.Services = []config.OCRService{s}
 	s.BaseURL = "https://backup.example/v1"
 	incoming.OCR.Services = []config.OCRService{s}
-	_, detail = backupConflictPrompt(local, incoming, s.ID)
-	if !strings.Contains(detail, "local.example") || !strings.Contains(detail, "backup.example") {
+	detail = backupConflictPrompt(local, incoming, []string{"openai", s.ID})
+	if !strings.Contains(detail, "https://relay.example/new") || !strings.Contains(detail, "local.example") || !strings.Contains(detail, "backup.example") {
 		t.Fatalf("missing OCR destinations: %q", detail)
 	}
 }
 
-func TestBackupMergeUnusedTemplate(t *testing.T) {
+func TestBackupReplaceUnusedTemplate(t *testing.T) {
 	// Fresh installs export the built-in template even when OpenAI was never set up.
 	a, store := ocrApp(t)
 	old := a.cfg.Services.Find("openai")
 	old.BaseURL, old.Enabled = "https://work.example/v1", true
 	store.values[keys.OpenAIKey] = "local"
-	store.failRead = keys.OpenAIKey
 	sel := config.BackupSelection{Sections: config.BackupServices}
 	if _, err := a.restoreSettingsBackup(t.Context(), fullBackup(config.Default(), nil), sel); err != nil {
 		t.Fatal(err)
 	}
-	if got := a.settings().Services.Find("openai"); *got != *old || len(store.writes) != 0 {
-		t.Fatal("unused template affected a working service")
+	if got := a.settings().Services.Find("openai"); got.Enabled || got.BaseURL != old.BaseURL || store.values[keys.OpenAIKey] != "local" {
+		t.Fatal("unused template activated or redirected a local key")
 	}
 }
 
@@ -759,7 +821,7 @@ func TestBackupSameCredentialAfterReinstall(t *testing.T) {
 	for name, value := range incoming {
 		store.values[name] = value
 	}
-	sel := config.BackupSelection{Sections: config.BackupKeyGroups, Credentials: config.BackupKeyGroups}
+	sel := config.BackupSelection{Sections: config.BackupKeyGroups, Credentials: true}
 	if msg, err := a.restoreSettingsBackup(t.Context(), fullBackup(cfg, incoming), sel); err != nil || msg == "" {
 		t.Fatalf("unexpected conflict: %v", err)
 	}
@@ -768,66 +830,42 @@ func TestBackupSameCredentialAfterReinstall(t *testing.T) {
 	}
 }
 
-func TestBackupUndoRemovedServices(t *testing.T) {
-	// Undo may reattach a key only for the exact snapshot and unchanged credential.
-	for _, mode := range []string{"restart", "changed-key", "edited-file", "manual-import"} {
-		t.Run(mode, func(t *testing.T) {
-			a, store := ocrApp(t)
-			s := config.NewOpenAICompatibleService(config.NewOpenAICompatibleID())
-			s.BaseURL, s.Model, s.Enabled = "https://work.example/v1", "model", true
-			a.cfg.Services = append(a.cfg.Services, s)
-			v := config.NewOCRService(config.OCROpenAI)
-			v.Model = "vision"
-			a.cfg.OCR = config.OCRSettings{Engine: v.ID, Services: []config.OCRService{v}}
-			key := keys.OpenAIKeyFor(s.ID)
-			store.values[key], store.values[keys.ForOCR(v)[0]] = "local-secret", "vision-secret"
-			sel := config.BackupSelection{Sections: config.BackupKeyGroups, ReplaceServices: true}
-			if _, err := a.restoreSettingsBackup(t.Context(), fullBackup(config.Default(), nil), sel); err != nil {
-				t.Fatal(err)
-			}
-			path := filepath.Join(filepath.Dir(a.cfgPath), previousSettingsBackup)
-			raw, err := os.ReadFile(path)
-			if err != nil || strings.Contains(string(raw), "local-secret") || strings.Contains(string(raw), "vision-secret") {
-				t.Fatal("missing or unsafe recovery point", err)
-			}
-			reopened, _ := ocrApp(t)
-			reopened.cfgPath, reopened.keys = a.cfgPath, store
-			reopened.cfg, err = config.Load(a.cfgPath)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if mode == "edited-file" {
-				if err := os.WriteFile(path, []byte(strings.ReplaceAll(string(raw), "work.example", "other.example")), 0600); err != nil {
-					t.Fatal(err)
-				}
-			}
-			file, err := reopened.previousBackup(t.Context())
-			if mode == "manual-import" {
-				file, err = config.OpenBackup(path)
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			data, err := file.Decode("")
-			if err != nil {
-				t.Fatal(err)
-			}
-			if mode == "changed-key" {
-				store.values[key] = "new-secret"
-			}
-			if _, err := reopened.restoreSettingsBackup(t.Context(), data, sel); err != nil {
-				t.Fatal(err)
-			}
-			got := reopened.settings()
-			if got.Services.IsEnabled(s.ID) != (mode == "restart") || (got.OCR.Engine == v.ID) != (mode == "restart" || mode == "changed-key") {
-				t.Fatalf("incorrect recovery binding: enabled=%v, OCR=%q", got.Services.IsEnabled(s.ID), got.OCR.Engine)
-			}
-		})
+func TestSnapshotDoesNotReattachDetachedKeys(t *testing.T) {
+	// An automatic snapshot is a normal unencrypted file. Its addresses can be edited.
+	a, store := ocrApp(t)
+	s := config.NewOpenAICompatibleService(config.NewOpenAICompatibleID())
+	s.BaseURL, s.Model, s.Enabled = "https://work.example/v1", "model", true
+	a.cfg.Services = append(a.cfg.Services, s)
+	v := config.NewOCRService(config.OCROpenAI)
+	v.Model = "vision"
+	a.cfg.OCR = config.OCRSettings{Engine: v.ID, Services: []config.OCRService{v}}
+	store.values[keys.OpenAIKeyFor(s.ID)] = "local-secret"
+	store.values[keys.ForOCR(v)[0]] = "vision-secret"
+	sel := config.BackupSelection{Sections: config.BackupKeyGroups}
+	if _, err := a.restoreSettingsBackup(t.Context(), fullBackup(config.Default(), nil), sel); err != nil {
+		t.Fatal(err)
+	}
+	file, err := a.previousBackup(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := file.Decode("")
+	if err != nil || len(data.Credentials) > 0 {
+		t.Fatal("unsafe recovery point", err)
+	}
+	if _, err := a.restoreSettingsBackup(t.Context(), data, sel); err != nil {
+		t.Fatal(err)
+	}
+	got := a.settings()
+	ids := got.Services.OpenAICompatibleIDs()
+	if len(ids) != 1 || ids[0] == s.ID || got.Services.Find(ids[0]).BaseURL != s.BaseURL || got.Services.IsEnabled(ids[0]) ||
+		len(got.OCR.Services) != 1 || got.OCR.Services[0].ID == v.ID || got.OCR.Services[0].Model != v.Model || got.OCR.Engine != config.Default().OCR.Engine || len(store.writes) != 0 {
+		t.Fatal("lost configuration or reused a key with an unverified destination")
 	}
 }
 
-func TestBackupUndoEngineOnly(t *testing.T) {
-	// Returning to a previously selected engine must preserve later account edits.
+func TestBackupSnapshotRestoresOCRList(t *testing.T) {
+	// An engine change must save the whole list and recheck credentials on restore.
 	a, store := ocrApp(t)
 	original := config.NewOCRService(config.OCRBaidu)
 	for _, name := range keys.ForOCR(original) {
@@ -849,20 +887,19 @@ func TestBackupUndoEngineOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	data, err := file.Decode("")
-	if err != nil || data.HasOCRServices() {
-		t.Fatalf("engine change captured the service list: %v", err)
+	if err != nil || !data.HasOCRServices() || data.Sections != config.BackupAll {
+		t.Fatalf("missing recovery snapshot: %v", err)
 	}
-	sel.ReplaceServices = true
 	delete(store.values, keys.ForOCR(original)[0])
-	if _, err := a.restoreSettingsBackup(t.Context(), data, sel); err == nil {
-		t.Fatal("selected an engine missing credentials")
+	if _, err := a.restoreSettingsBackup(t.Context(), data, sel); err != nil || a.settings().OCR.Engine != config.Default().OCR.Engine {
+		t.Fatal("selected an engine missing credentials", err)
 	}
 	store.values[keys.ForOCR(original)[0]] = "saved"
 	if _, err := a.restoreSettingsBackup(t.Context(), data, sel); err != nil {
 		t.Fatal(err)
 	}
-	if got := a.settings().OCR; got.Engine != original.ID || !slices.Equal(got.Services, []config.OCRService{original, extra}) {
-		t.Fatal("undo replaced the later service")
+	if got := a.settings().OCR; got.Engine != original.ID || !slices.Equal(got.Services, []config.OCRService{original}) {
+		t.Fatal("snapshot did not restore the original OCR list and engine")
 	}
 }
 
@@ -876,7 +913,7 @@ func TestBackupCredentialFeedback(t *testing.T) {
 	vision.BaseURL, vision.Model = "http://localhost:9800/v1", "vision"
 	cfg.OCR.Services = []config.OCRService{vision, config.NewOCRService(config.OCRBaidu)}
 	credentials := map[string]string{keys.BaiduAppID: "id", keys.AzureKey: "global"}
-	if n := incompleteAccounts(cfg, config.BackupKeyGroups, credentials); n != 3 {
+	if n := countIncompleteAccounts(cfg, config.BackupKeyGroups, credentials); n != 3 {
 		t.Fatalf("got %d incomplete services", n)
 	}
 	store.failRead = keys.DeeplKey
@@ -886,70 +923,42 @@ func TestBackupCredentialFeedback(t *testing.T) {
 		t.Fatalf("missing affected account: %v", err)
 	}
 	data.Settings.Appearance.Theme = config.ThemeDark
-	if _, err := a.restoreSettingsBackup(t.Context(), data, config.BackupSelection{Sections: config.BackupGeneral}); err != nil || a.settings().Appearance.Theme != config.ThemeDark {
+	if _, err := a.restoreSettingsBackup(t.Context(), data, config.BackupSelection{Sections: config.BackupPreferences}); err != nil || a.settings().Appearance.Theme != config.ThemeDark {
 		t.Fatalf("unselected credentials blocked restore: %v", err)
 	}
 }
 
-func TestBackupUndoChangedEndpoint(t *testing.T) {
-	// A selected credential can authorize a new gateway without changing the
-	// secret. In that case undo must be able to return to the original gateway.
+func TestBackupEncryptionChoice(t *testing.T) {
+	// An empty keyring must not silently turn an encrypted export into plaintext.
 	a, store := ocrApp(t)
-	old := a.cfg.Services.Find("openai")
-	old.BaseURL, old.Enabled = "https://work.example/v1", true
-	store.values[keys.OpenAIKey] = "same"
-	next := a.cfg.Clone()
-	next.Services.Find("openai").BaseURL = "https://other.example/v1"
-	data := fullBackup(next, map[string]string{keys.OpenAIKey: "same"})
-	sel := config.BackupSelection{Sections: config.BackupServices, Credentials: config.BackupServices}
-	if _, err := a.restoreSettingsBackup(t.Context(), data, sel); err != nil || a.settings().Services.Find("openai").BaseURL != next.Services.Find("openai").BaseURL {
-		t.Fatal("same-key migration failed", err)
+	path := filepath.Join(t.TempDir(), "settings.sotto-backup")
+	selection := config.BackupSelection{Sections: config.BackupServices}
+	if _, err := a.saveSettingsBackup(t.Context(), path, selection, ""); err != nil {
+		t.Fatal(err)
 	}
-	file, err := a.previousBackup(t.Context())
+	selection.Credentials = true
+	clear(store.values)
+	if _, err := a.saveSettingsBackup(t.Context(), path, selection, "password"); err != nil {
+		t.Fatal(err)
+	}
+	file, err := config.OpenBackup(path)
+	if err != nil || !file.Encrypted() {
+		t.Fatalf("unexpected plaintext: %v", err)
+	}
+	data, err := file.Decode("password")
+	if err != nil || len(data.Credentials) != 0 {
+		t.Fatalf("expected settings only: %v", err)
+	}
+	store.values[keys.DeeplKey] = "fixture"
+	if _, err := a.saveSettingsBackup(t.Context(), path, selection, "password"); err != nil {
+		t.Fatal(err)
+	}
+	file, err = config.OpenBackup(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	undo, err := file.Decode("")
-	if err != nil {
-		t.Fatal(err)
-	}
-	sel.Credentials, sel.ReplaceServices = 0, true
-	if _, err := a.restoreSettingsBackup(t.Context(), undo, sel); err != nil || *a.settings().Services.Find("openai") != *old {
-		t.Fatal("same-key undo required repair", err)
-	}
-}
-
-func TestBackupUndoLargeListRollback(t *testing.T) {
-	// Splitting a large keyring record must not compromise the previous
-	// recovery point if a later record cannot be saved.
-	a, store := ocrApp(t)
-	for range bindingsPerEntry + 1 {
-		s := config.NewOpenAICompatibleService(config.NewOpenAICompatibleID())
-		s.Model, s.BaseURL, s.Enabled = "model", "https://work.example/v1", true
-		a.cfg.Services = append(a.cfg.Services, s)
-		store.values[keys.OpenAIKeyFor(s.ID)] = "local-key"
-	}
-	original := a.cfg.Services.OpenAICompatibleIDs()
-	entries := bindingEntries(len(original))
-	store.values[entries[0]], store.fail = "old-proof", entries[1]
-	sel := config.BackupSelection{Sections: config.BackupServices, ReplaceServices: true}
-	data := fullBackup(config.Default(), nil)
-	if _, err := a.restoreSettingsBackup(t.Context(), data, sel); err == nil || store.values[entries[0]] != "old-proof" || !slices.Equal(a.cfg.Services.OpenAICompatibleIDs(), original) {
-		t.Fatal("failed replacement damaged the prior bindings or service list")
-	}
-	store.fail = ""
-	if _, err := a.restoreSettingsBackup(t.Context(), data, sel); err != nil {
-		t.Fatal(err)
-	}
-	file, err := a.previousBackup(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	undo, err := file.Decode("")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := a.restoreSettingsBackup(t.Context(), undo, sel); err != nil || !slices.Equal(a.cfg.Services.OpenAICompatibleIDs(), original) {
-		t.Fatalf("did not recover all service identities: %v", err)
+	data, err = file.Decode("password")
+	if err != nil || data.Credentials[keys.DeeplKey] != "fixture" || len(store.writes) != 0 {
+		t.Fatalf("export must read credentials without writing to the keyring: %v", err)
 	}
 }

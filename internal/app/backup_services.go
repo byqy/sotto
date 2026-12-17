@@ -17,7 +17,7 @@ type restoreCredentials struct {
 	original   keys.Snapshot
 	writes     map[string]string
 	aliases    map[string]string
-	paired     map[string]bool // indexed by the first credential name of each account
+	imported   map[string]bool // service IDs whose backup credentials were accepted
 	incomplete []string
 }
 
@@ -31,22 +31,23 @@ func (r restoreCredentials) get(name string) string {
 	return r.original.Get(name)
 }
 
+type backupAccount struct {
+	id   string
+	keys []string
+}
+
 func (a *application) backupCredentials(previous config.Settings, data config.BackupData, choices backupChoices) (restoreCredentials, error) {
-	type account struct {
-		id   string
-		keys []string
-	}
 	cfg, incoming := data.Settings, data.Credentials
 	r := restoreCredentials{
-		writes:  make(map[string]string),
-		aliases: make(map[string]string),
-		paired:  make(map[string]bool),
+		writes:   make(map[string]string),
+		aliases:  make(map[string]string),
+		imported: make(map[string]bool),
 	}
-	var accounts []account
+	var accounts []backupAccount
 	var names []string
 	include := func(id string, group []string, needLocal bool) {
 		if slices.ContainsFunc(group, func(k string) bool { return incoming[k] != "" }) {
-			accounts = append(accounts, account{id, group})
+			accounts = append(accounts, backupAccount{id, group})
 		} else if !needLocal {
 			return
 		}
@@ -54,7 +55,7 @@ func (a *application) backupCredentials(previous config.Settings, data config.Ba
 	}
 	if choices.scope.Has(config.BackupServices) {
 		for _, s := range cfg.Services {
-			include(s.ID, keys.ForServices(s.ID), !s.Unconfigured() || (choices.replaceServices && endpointChanged(previous.Services, s)))
+			include(s.ID, keys.ForServices(s.ID), !s.Unconfigured() || endpointChanged(previous.Services, s))
 		}
 		for _, old := range previous.Services {
 			if old.RestoredFrom == "" || !config.IsOpenAICompatibleID(old.ID) || cfg.Services.Find(old.ID) != nil {
@@ -80,24 +81,21 @@ func (a *application) backupCredentials(previous config.Settings, data config.Ba
 			}
 		}
 	}
-	lists := choices.scope
-	if !data.HasOCRServices() {
-		lists &^= config.BackupOCR
-	}
-	if detached := detachedKeys(previous, cfg, lists, choices.replaceServices); len(detached) > 0 {
-		names = append(names, detached...)
-		names = append(names, bindingEntries(len(detached))...)
-		slices.Sort(names)
-		names = slices.Compact(names)
-	}
 	if len(names) == 0 {
 		return r, nil
 	}
 	r.original = a.keys.Snapshot(names)
 	if err := r.original.Err(); err != nil {
-		return r, backupReadError(cfg, previous, r.original, err)
+		return r, backupReadError(cfg, r.original, err)
 	}
-	a.verifyUndoBindings(data, previous, lists, r)
+	err := r.resolve(accounts, data, choices.replace)
+	return r, err
+}
+
+// A decision applies to the entire account, including omitted optional fields.
+func (r *restoreCredentials) resolve(accounts []backupAccount, data config.BackupData, replace map[string]bool) error {
+	incoming := data.Credentials
+	get := func(name string) string { return incoming[name] }
 	var conflicts backupCredentialConflicts
 	for _, account := range accounts {
 		stored, same := false, true
@@ -106,26 +104,12 @@ func (a *application) backupCredentials(previous config.Settings, data config.Ba
 			stored = stored || value != ""
 			same = same && value == incoming[name]
 		}
-		if same {
-			// The user supplied this exact account for the imported endpoint.
-			// No keyring mutation or overwrite confirmation is needed.
-			r.paired[account.keys[0]] = true
-			continue
-		}
-		if stored {
-			// Replacing a credential group clears omitted fields. Only optional
-			// fields (e.g. Azure region) may be dropped from an existing account.
-			ocr, online := cfg.OCR.Find(account.id)
-			get := func(name string) string { return incoming[name] }
-			if (online && missingOCRCredentials(ocr, get)) || (!online && missingTranslationCredentials(cfg, account.id, account.keys, get)) {
-				label := shared.ServiceDisplayName(cfg.Services, account.id)
-				if online {
-					label = "文字识别 · " + ocr.DisplayName()
-				}
+		if stored && !same {
+			if label := account.incompleteLabel(data.Settings, get); label != "" {
 				r.incomplete = append(r.incomplete, label)
 				continue
 			}
-			overwrite, decided := choices.replace[account.id]
+			overwrite, decided := replace[account.id]
 			if !decided {
 				conflicts = append(conflicts, account.id)
 			}
@@ -133,45 +117,51 @@ func (a *application) backupCredentials(previous config.Settings, data config.Ba
 				continue
 			}
 		}
-		r.paired[account.keys[0]] = true
+		// An identical account verifies the destination without a keyring write.
+		r.imported[account.id] = true
+		if same {
+			continue
+		}
 		for _, name := range account.keys {
 			r.writes[name] = incoming[name]
 		}
 	}
 	if len(conflicts) != 0 {
-		return r, conflicts
+		return conflicts
 	}
-	return r, nil
+	return nil
 }
 
-// A key can outlive its server settings. A disabled service with the old
-// ID could still use that key in a probe. Give the imported server its own
-// identity and reuse it only for the same source and destination.
-func restoreServices(local config.ServiceSettings, cfg config.Settings, creds restoreCredentials, replace bool) (config.ServiceSettings, []string) {
+// Only a verified credential may follow a changed endpoint. A disabled
+// service can still run connection tests, so an unpaired key needs a new ID.
+func (r restoreCredentials) unpaired(id string, names []string) bool {
+	return !r.imported[id] && slices.ContainsFunc(names, func(name string) bool { return r.get(name) != "" })
+}
+
+func restoreServices(local config.ServiceSettings, cfg config.Settings, creds restoreCredentials) (config.ServiceSettings, []string) {
 	var result config.ServiceSettings
 	var pending []string
 	for _, s := range cfg.Services {
-		old := local.Find(s.ID)
 		group := keys.ForServices(s.ID)
-		key := keys.OpenAIKeyFor(s.ID)
-		changed := endpointChanged(local, s)
-		protected := changed && !creds.paired[key] && creds.get(key) != ""
-		// Built-in templates are serialized even when the account was never added.
-		if s.Unconfigured() && len(group) > 0 {
-			if !creds.paired[group[0]] {
-				if old != nil && (protected || !replace) {
-					s = *old
-					if replace && changed {
-						s.Enabled = false
-					}
-				}
-				result = append(result, s)
-				continue
-			}
-			s.HasAccount = true
+		if len(group) == 0 {
+			result = append(result, s)
+			continue
 		}
-		if protected {
-			if old != nil {
+		changed := endpointChanged(local, s) && creds.unpaired(s.ID, group)
+		if s.Unconfigured() {
+			// A fresh install includes an unused OpenAI template.
+			if creds.imported[s.ID] {
+				s.HasAccount = true
+			} else if old := local.Find(s.ID); changed && old != nil {
+				s = *old
+				s.Enabled = false
+			}
+			result = append(result, s)
+			continue
+		}
+		if changed {
+			// The built-in slot cannot be removed or redirected to a new host.
+			if old := local.Find(s.ID); s.ID == "openai" && old != nil {
 				retained := *old
 				retained.Enabled = old.Enabled && s.Enabled
 				retained.Manual = old.Manual || s.Manual
@@ -183,7 +173,6 @@ func restoreServices(local config.ServiceSettings, cfg config.Settings, creds re
 				s.Manual = s.Manual || prev.Manual
 			} else {
 				s.ID = config.NewOpenAICompatibleID()
-				s.Enabled = false
 			}
 			group = keys.ForServices(s.ID)
 		}
@@ -194,100 +183,48 @@ func restoreServices(local config.ServiceSettings, cfg config.Settings, creds re
 		}
 		result = append(result, s)
 	}
-	if !replace {
-		for _, old := range local {
-			if result.Find(old.ID) != nil {
-				continue
-			}
-			// After a later credentialed restore, discard only an unchanged,
-			// still-keyless placeholder. Keep edited or repaired accounts.
-			if creds.aliases[old.RestoredFrom] == old.ID && creds.get(keys.OpenAIKeyFor(old.ID)) == "" {
-				src := *cfg.Services.Find(old.RestoredFrom)
-				src.ID, src.RestoredFrom, src.Enabled, src.HasAccount = old.ID, old.RestoredFrom, false, true
-				if src == old {
-					continue
-				}
-			}
-			result = append(result, old)
-		}
-	}
 	return result, pending
 }
 
-func restoreOCR(local config.OCRSettings, data config.BackupData, creds restoreCredentials, replace bool) (config.OCRSettings, []string) {
-	imported := data.Settings.OCR
-	result := config.OCRSettings{Engine: imported.Engine}
-	if !data.HasOCREngine() {
-		result.Engine = local.Engine
-	}
+func restoreOCR(local config.OCRSettings, ocr config.OCRSettings, selected bool, creds restoreCredentials) (config.OCRSettings, []string) {
 	var pending []string
-	for _, s := range imported.Services {
-		selected := data.HasOCREngine() && s.ID == imported.Engine
-		old, exists := local.Find(s.ID)
-		if s.Provider == config.OCROpenAI && !old.SameEndpoint(s) {
-			key := keys.ForOCR(s)[0]
-			if !creds.paired[key] && creds.get(key) != "" {
-				if exists {
-					result.Services = append(result.Services, old)
-				}
-				s.RestoredFrom, s.ID = s.ID, creds.aliases[s.ID]
-				if s.ID == "" {
-					s.ID = config.NewOCRService(config.OCROpenAI).ID
-				}
+	for i, s := range ocr.Services {
+		old, _ := local.Find(s.ID)
+		if s.Provider == config.OCROpenAI && !old.SameEndpoint(s) && creds.unpaired(s.ID, keys.ForOCR(s)) {
+			s.RestoredFrom, s.ID = s.ID, creds.aliases[s.ID]
+			if s.ID == "" {
+				s.ID = config.NewOCRService(config.OCROpenAI).ID
 			}
+			if selected && ocr.Engine == s.RestoredFrom {
+				ocr.Engine = s.ID
+			}
+			ocr.Services[i] = s
 		}
-		missing := missingOCRCredentials(s, creds.get)
-		if missing {
+		if missingOCRCredentials(s, creds.get) {
 			pending = append(pending, "文字识别 · "+s.DisplayName())
 		}
-		// Follow the imported endpoint even if an unrelated local key forced a new ID.
-		if selected {
-			result.Engine = s.ID
-		}
-		if result.Engine == s.ID && (missing || s.Validate() != nil) {
-			result.Engine = config.Default().OCR.Engine
-		}
-		result.Services = append(result.Services, s)
 	}
-	if !replace {
-		for _, old := range local.Services {
-			if _, ok := result.Find(old.ID); ok {
-				continue
-			}
-			if creds.aliases[old.RestoredFrom] == old.ID && creds.get(keys.ForOCR(old)[0]) == "" {
-				src, _ := imported.Find(old.RestoredFrom)
-				src.ID, src.RestoredFrom = old.ID, old.RestoredFrom
-				if src == old {
-					continue
-				}
-			}
-			result.Services = append(result.Services, old)
-		}
+	// A list-only restore must not redirect the active engine.
+	active, online := ocr.Find(ocr.Engine)
+	previous, wasOnline := local.Find(local.Engine)
+	if online && (missingOCRCredentials(active, creds.get) || active.Validate() != nil) ||
+		!selected && wasOnline && (!online || !previous.SameEndpoint(active)) {
+		ocr.Engine = config.Default().OCR.Engine
 	}
-	// A list-only backup cannot switch the current engine to another server.
-	if !data.HasOCREngine() {
-		if old, online := local.Find(local.Engine); online {
-			if current, ok := result.Find(old.ID); !ok || !old.SameEndpoint(current) {
-				result.Engine = config.Default().OCR.Engine
-			}
-		}
-	}
-	return result, pending
+	return ocr, pending
 }
 
 // A failed snapshot must abort before any writes, but the user can still
 // restore unrelated features without retrying the failing account.
-func backupReadError(cfg, local config.Settings, stored keys.Snapshot, err error) error {
-	for _, source := range []config.Settings{cfg, local} {
-		for _, s := range source.Services {
-			if names := keys.ForServices(s.ID); len(names) > 0 && stored.Err(names...) != nil {
-				return usermessage.Explain(err, fmt.Sprintf("无法读取「%s」的凭证，请稍后重试，或取消勾选翻译服务", shared.ServiceDisplayName(source.Services, s.ID)))
-			}
+func backupReadError(cfg config.Settings, stored keys.Snapshot, err error) error {
+	for _, s := range cfg.Services {
+		if names := keys.ForServices(s.ID); len(names) > 0 && stored.Err(names...) != nil {
+			return usermessage.Explain(err, fmt.Sprintf("无法读取「%s」的凭证，请稍后重试，或取消勾选翻译服务", shared.ServiceDisplayName(cfg.Services, s.ID)))
 		}
-		for _, s := range source.OCR.Services {
-			if names := keys.ForOCR(s); len(names) > 0 && stored.Err(names...) != nil {
-				return usermessage.Explain(err, fmt.Sprintf("无法读取「%s」的凭证，请稍后重试，或取消勾选文字识别", s.DisplayName()))
-			}
+	}
+	for _, s := range cfg.OCR.Services {
+		if names := keys.ForOCR(s); len(names) > 0 && stored.Err(names...) != nil {
+			return usermessage.Explain(err, fmt.Sprintf("无法读取「%s」的凭证，请稍后重试，或取消勾选文字识别", s.DisplayName()))
 		}
 	}
 	return usermessage.Explain(err, "无法读取系统凭证，请稍后重试")
@@ -303,9 +240,20 @@ func missingOCRCredentials(s config.OCRService, get func(string) string) bool {
 	return !s.LocalEndpoint() && slices.ContainsFunc(keys.ForOCR(s), func(name string) bool { return get(name) == "" })
 }
 
-func incompleteAccounts(cfg config.Settings, scope config.BackupScope, values map[string]string) int {
+func (a backupAccount) incompleteLabel(cfg config.Settings, get func(string) string) string {
+	if ocr, ok := cfg.OCR.Find(a.id); ok {
+		if missingOCRCredentials(ocr, get) {
+			return "文字识别 · " + ocr.DisplayName()
+		}
+	} else if missingTranslationCredentials(cfg, a.id, a.keys, get) {
+		return shared.ServiceDisplayName(cfg.Services, a.id)
+	}
+	return ""
+}
+
+func countIncompleteAccounts(cfg config.Settings, scope config.BackupScope, values map[string]string) int {
 	get := func(name string) string { return values[name] }
-	count := 0
+	missing := 0
 	if scope.Has(config.BackupServices) {
 		for _, s := range cfg.Services {
 			group := keys.ForServices(s.ID)
@@ -313,16 +261,16 @@ func incompleteAccounts(cfg config.Settings, scope config.BackupScope, values ma
 				continue
 			}
 			if missingTranslationCredentials(cfg, s.ID, group, get) {
-				count++
+				missing++
 			}
 		}
 	}
 	if scope.Has(config.BackupOCR) {
 		for _, s := range cfg.OCR.Services {
 			if missingOCRCredentials(s, get) {
-				count++
+				missing++
 			}
 		}
 	}
-	return count
+	return missing
 }

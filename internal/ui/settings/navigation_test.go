@@ -185,7 +185,7 @@ func TestSubmittedDraftFailureAfterNavigation(t *testing.T) {
 			started, release := make(chan struct{}), make(chan struct{})
 			unblock := sync.OnceFunc(func() { close(release) })
 			fail := func() error { close(started); <-release; return errors.New("write failed") }
-			file := testBackupFile(t, config.BackupAll, "")
+			file := testBackupFile(t, config.BackupAll)
 			var restored config.BackupScope
 			v := NewView(tab, config.Default(), Actions{
 				Credentials:            func(string) (CredentialStatus, error) { return CredentialStatus{}, nil },
@@ -225,13 +225,17 @@ func TestSubmittedDraftFailureAfterNavigation(t *testing.T) {
 			if restored != 0 {
 				t.Fatal("restore overwrote a failed draft")
 			}
-			settingsClick(t, tt, "恢复"+page)
+			group := page
+			if tab == TabBehavior {
+				group = "应用偏好"
+			}
+			settingsClick(t, tt, "恢复"+group)
 			settingsClick(t, tt, "恢复设置")
 			drainSettingsTasks(v)
 			tt.Frame()
 			expected := config.BackupAll &^ config.BackupServices
 			if tab == TabBehavior {
-				expected = config.BackupAll &^ config.BackupBehavior
+				expected = config.BackupAll &^ config.BackupPreferences
 			}
 			if restored != expected {
 				t.Fatalf("unrelated restore = %v, want %v", restored, expected)

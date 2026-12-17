@@ -37,7 +37,7 @@ func TestBackupFeatureCombinations(t *testing.T) {
 	base.Hotkeys.Panel = "Ctrl+K"
 	path := filepath.Join(t.TempDir(), "selection.sotto-backup")
 	for scope := BackupScope(1); scope <= BackupAll; scope++ {
-		if err := SaveBackup(path, source, scope, nil, "", "test"); err != nil {
+		if err := SaveBackup(path, source, BackupSelection{Sections: scope}, nil, "", "test"); err != nil {
 			t.Fatal(err)
 		}
 		file, err := OpenBackup(path)
@@ -49,19 +49,14 @@ func TestBackupFeatureCombinations(t *testing.T) {
 		if err != nil || data.Sections != scope {
 			t.Fatalf("scope %d: %v, %v", scope, data.Sections, err)
 		}
-		got := data.Apply(base, scope)
+		got, err := data.Apply(base, scope)
+		if err != nil {
+			t.Fatal(err)
+		}
 		want := base.Clone()
-		if scope.Has(BackupGeneral) {
-			want.Appearance.Theme = source.Appearance.Theme
+		if scope.Has(BackupPreferences) {
+			want.Appearance, want.Selection, want.Translation, want.Hotkeys = source.Appearance, source.Selection, source.Translation, source.Hotkeys
 			want.App.AutoUpdate, want.App.TrayClickAction = source.App.AutoUpdate, source.App.TrayClickAction
-		}
-		if scope.Has(BackupBehavior) {
-			want.Appearance.BodyFontSize, want.Selection = source.Appearance.BodyFontSize, source.Selection
-			want.Translation = source.Translation
-			want.Translation.Input, want.Translation.CopyFormats = base.Translation.Input, base.Translation.CopyFormats
-		}
-		if scope.Has(BackupText) {
-			want.Translation.Input, want.Translation.CopyFormats = source.Translation.Input, source.Translation.CopyFormats
 		}
 		if scope.Has(BackupServices) {
 			want.Services = source.Services
@@ -69,14 +64,11 @@ func TestBackupFeatureCombinations(t *testing.T) {
 		if scope.Has(BackupOCR) {
 			want.OCR = source.OCR
 		}
-		if scope.Has(BackupHotkeys) {
-			want.Hotkeys = source.Hotkeys
-		}
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("scope %d: got %+v, want %+v", scope, got, want)
 		}
 	}
-	if err := SaveBackup(path, source, 0, nil, "", "test"); err == nil {
+	if err := SaveBackup(path, source, BackupSelection{Sections: 0}, nil, "", "test"); err == nil {
 		t.Fatal("empty selection overwrote backup")
 	}
 }
@@ -151,35 +143,50 @@ func checkBackupPaths(t *testing.T, file *BackupFile, source Settings, scope Bac
 	}
 	delete(want, "history")
 	delete(want["app"].(map[string]any), "openAtLogin")
-	appearance, tr := want["appearance"].(map[string]any), want["translation"].(map[string]any)
-	if !scope.Has(BackupGeneral) {
-		delete(want, "app")
-		delete(appearance, "theme")
-	}
-	if !scope.Has(BackupBehavior) {
-		delete(want, "selection")
-		delete(appearance, "bodyFontSize")
-		for _, field := range []string{"targetLanguage", "displayMode", "instructions", "bubble", "minimal"} {
-			delete(tr, field)
+	if !scope.Has(BackupPreferences) {
+		for _, key := range []string{"app", "appearance", "translation", "selection", "hotkeys"} {
+			delete(want, key)
 		}
 	}
-	if !scope.Has(BackupText) {
-		delete(tr, "input")
-		delete(tr, "copyFormats")
+	if !scope.Has(BackupOCR) {
+		delete(want, "ocr")
 	}
-	if len(appearance) == 0 {
-		delete(want, "appearance")
-	}
-	if len(tr) == 0 {
-		delete(want, "translation")
-	}
-	for section, name := range map[BackupScope]string{BackupOCR: "ocr", BackupServices: "services", BackupHotkeys: "hotkeys"} {
-		if !scope.Has(section) {
-			delete(want, name)
-		}
+	if !scope.Has(BackupServices) {
+		delete(want, "services")
 	}
 	if file.Version != 2 || !reflect.DeepEqual(got, want) {
 		t.Fatalf("scope %d changed settings paths or values: %s", scope, file.Settings)
+	}
+}
+
+func TestBackupApplyIsolatesSelectedSettings(t *testing.T) {
+	// Retrying a restore must see the original input even after the first
+	// result was edited or assigned a new service ID.
+	source, local := Default(), Default()
+	source.OCR.Services = []OCRService{NewOCRService(OCRBaidu)}
+	source.Translation.CopyFormats = []string{"snake"}
+	local.Translation.CopyFormats = []string{"kebab"}
+	before := local.Clone()
+	raw, err := (BackupData{Settings: source, Sections: BackupAll}).marshalSettings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := decodeSections(backupVersion, raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, data := range []BackupData{decoded, {Settings: source, Sections: BackupAll}} {
+		saved := data.Settings.Clone()
+		got, err := data.Apply(local, BackupAll)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got.Translation.CopyFormats[0] = "camel"
+		got.Services[0].Name = "changed"
+		got.OCR.Services[0].ID = "changed"
+		if !reflect.DeepEqual(data.Settings, saved) || !reflect.DeepEqual(local, before) {
+			t.Fatal("restore mutated its inputs")
+		}
 	}
 }
 
@@ -211,18 +218,21 @@ func TestBackupSparseSettings(t *testing.T) {
 		if data.Sections != BackupAll&^BackupOCR {
 			t.Fatalf("wrong scope %v", data.Sections)
 		}
-		got := data.Apply(base, data.Sections&^BackupServices)
+		got, err := data.Apply(base, data.Sections&^BackupServices)
+		if err != nil {
+			t.Fatal(err)
+		}
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("v%d replaced omitted values or lost explicit clears: %+v", version, got)
 		}
 	}
 	for raw, want := range map[string]BackupScope{
-		`{"schemaVersion":2,"appearance":{"bodyFontSize":18}}`:                BackupBehavior,
-		`{"schemaVersion":2,"appearance":{"theme":"dark"}}`:                   BackupGeneral,
-		`{"schemaVersion":2,"translation":{"input":{"stripMarkdown":false}}}`: BackupText,
-		`{"schemaVersion":2,"translation":{"instructions":""}}`:               BackupBehavior,
+		`{"schemaVersion":2,"appearance":{"bodyFontSize":18}}`:                BackupPreferences,
+		`{"schemaVersion":2,"appearance":{"theme":"dark"}}`:                   BackupPreferences,
+		`{"schemaVersion":2,"translation":{"input":{"stripMarkdown":false}}}`: BackupPreferences,
+		`{"schemaVersion":2,"translation":{"instructions":""}}`:               BackupPreferences,
 		`{"schemaVersion":2,"services":[]}`:                                   BackupServices,
-		`{"schemaVersion":2,"hotkeys":{"panel":null}}`:                        BackupHotkeys,
+		`{"schemaVersion":2,"hotkeys":{"panel":null}}`:                        BackupPreferences,
 	} {
 		data, err := decodeSections(2, []byte(raw))
 		if err != nil || data.Sections != want {
@@ -249,7 +259,8 @@ func TestEncryptedPartialBackup(t *testing.T) {
 	cfg.Translation.Input.StripMarkdown = true
 	cfg.Translation.Instructions = "private"
 	cfg.OCR.Services = []OCRService{NewOCRService(OCRBaidu)}
-	if err := SaveBackup(path, cfg, BackupText|BackupOCR, map[string]string{"ocr-baidu-secret": "sample"}, "password", ""); err != nil {
+	err := SaveBackup(path, cfg, BackupSelection{Sections: BackupOCR, Credentials: true}, map[string]string{"ocr-baidu-secret": "sample"}, "password", "")
+	if err != nil {
 		t.Fatal(err)
 	}
 	file, err := OpenBackup(path)
@@ -257,7 +268,7 @@ func TestEncryptedPartialBackup(t *testing.T) {
 		t.Fatal(err)
 	}
 	data, err := file.Decode("password")
-	if err != nil || data.Sections != BackupText|BackupOCR || !data.Settings.Translation.Input.StripMarkdown || data.Settings.Translation.Instructions != "" || data.Credentials["ocr-baidu-secret"] != "sample" {
+	if err != nil || data.Sections != BackupOCR || data.Settings.Translation.Input.StripMarkdown || data.Settings.Translation.Instructions != "" || data.Credentials["ocr-baidu-secret"] != "sample" {
 		t.Fatalf("encrypted partial backup lost its scope or credentials: %v", err)
 	}
 }

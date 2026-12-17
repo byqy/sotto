@@ -1,129 +1,99 @@
 package config
 
 import (
-	"bytes"
-	"encoding/json/jsontext"
+	"encoding/json"
 	jsonv2 "encoding/json/v2"
-	"fmt"
-	"reflect"
-	"strings"
+	"slices"
 
 	"sotto/internal/usermessage"
 )
 
-// BackupScope follows the settings pages, not the layout of settings.json.
 type BackupScope uint8
 
 const (
-	BackupGeneral BackupScope = 1 << iota
-	BackupBehavior
+	BackupPreferences BackupScope = 1 << iota
 	BackupServices
 	BackupOCR
-	BackupHotkeys
-	BackupText
-	BackupAll       = BackupGeneral | BackupBehavior | BackupServices | BackupOCR | BackupHotkeys | BackupText
 	BackupKeyGroups = BackupServices | BackupOCR
+	BackupAll       = BackupPreferences | BackupKeyGroups
 )
 
 type BackupSelection struct {
-	Sections        BackupScope
-	Credentials     BackupScope
-	ReplaceServices bool
+	Sections    BackupScope
+	Credentials bool
+	KeepHotkeys bool
 }
 
 func (s BackupSelection) Valid() bool {
-	return s.Sections != 0 && s.Sections&^BackupAll == 0 && s.Credentials&^(s.Sections&BackupKeyGroups) == 0
+	return s.Sections != 0 && s.Sections&^BackupAll == 0 && (!s.Credentials || s.Sections.Has(BackupKeyGroups))
 }
 
 func (s BackupScope) Has(group BackupScope) bool { return s&group != 0 }
 
-func (s BackupScope) DefaultRestore(source, target string) BackupScope {
-	if source != target {
-		return s &^ BackupHotkeys
-	}
-	return s
-}
-
-// A field belongs to one settings page even when its parent object spans
-// several pages. Keep export, presence detection and restore on the same list.
-type backupField struct {
-	group  BackupScope
-	value  func(*Settings) any
-	copyTo func(dst, src *Settings)
-}
-
-func settingField[T any](group BackupScope, get func(*Settings) *T) backupField {
-	return backupField{group,
-		func(s *Settings) any { return *get(s) },
-		func(dst, src *Settings) { *get(dst) = *get(src) },
+func (b BackupData) DefaultRestore(source, target string, credentialGroups BackupScope) BackupSelection {
+	return BackupSelection{
+		Sections:    b.Sections,
+		Credentials: b.Sections.Has(credentialGroups & BackupKeyGroups),
+		KeepHotkeys: b.HasHotkeys() && source != target,
 	}
 }
 
-var backupFields = map[jsontext.Pointer]backupField{
-	"/appearance/theme":    settingField(BackupGeneral, func(s *Settings) *string { return &s.Appearance.Theme }),
-	"/app/trayClickAction": settingField(BackupGeneral, func(s *Settings) *string { return &s.App.TrayClickAction }),
-	"/app/autoUpdate":      settingField(BackupGeneral, func(s *Settings) *bool { return &s.App.AutoUpdate }),
+// Preferences travel together. Startup and history stay on this device.
+type backupApp struct {
+	AutoUpdate      bool   `json:"autoUpdate"`
+	TrayClickAction string `json:"trayClickAction"`
+}
 
-	"/translation/targetLanguage":   settingField(BackupBehavior, func(s *Settings) *string { return &s.Translation.TargetLanguage }),
-	"/translation/displayMode":      settingField(BackupBehavior, func(s *Settings) *string { return &s.Translation.DisplayMode }),
-	"/translation/instructions":     settingField(BackupBehavior, func(s *Settings) *string { return &s.Translation.Instructions }),
-	"/appearance/bodyFontSize":      settingField(BackupBehavior, func(s *Settings) *int { return &s.Appearance.BodyFontSize }),
-	"/translation/bubble/autoHide":  settingField(BackupBehavior, func(s *Settings) *bool { return &s.Translation.Bubble.AutoHide }),
-	"/translation/minimal/autoHide": settingField(BackupBehavior, func(s *Settings) *bool { return &s.Translation.Minimal.AutoHide }),
-	"/selection/showButton":         settingField(BackupBehavior, func(s *Settings) *bool { return &s.Selection.ShowButton }),
-	"/selection/protectClipboard":   settingField(BackupBehavior, func(s *Settings) *bool { return &s.Selection.ProtectClipboard }),
+type backupPreferences struct {
+	App         backupApp           `json:"app"`
+	Appearance  AppearanceSettings  `json:"appearance"`
+	Selection   SelectionSettings   `json:"selection"`
+	Translation TranslationSettings `json:"translation"`
+	Hotkeys     hotkeySettingsJSON  `json:"hotkeys"`
+}
 
-	"/services": settingField(BackupServices, func(s *Settings) *ServiceSettings { return &s.Services }),
-
-	"/ocr/engine":   settingField(BackupOCR, func(s *Settings) *string { return &s.OCR.Engine }),
-	"/ocr/services": settingField(BackupOCR, func(s *Settings) *[]OCRService { return &s.OCR.Services }),
-
-	"/hotkeys/panel":              settingField(BackupHotkeys, func(s *Settings) *string { return &s.Hotkeys.Panel }),
-	"/hotkeys/ocr":                settingField(BackupHotkeys, func(s *Settings) *string { return &s.Hotkeys.Ocr }),
-	"/hotkeys/ocrText":            settingField(BackupHotkeys, func(s *Settings) *string { return &s.Hotkeys.OcrText }),
-	"/hotkeys/selection":          settingField(BackupHotkeys, func(s *Settings) *string { return &s.Hotkeys.Selection }),
-	"/hotkeys/minimalTranslation": settingField(BackupHotkeys, func(s *Settings) *string { return &s.Hotkeys.MinimalTranslation }),
-	"/hotkeys/history":            settingField(BackupHotkeys, func(s *Settings) *string { return &s.Hotkeys.History }),
-
-	"/translation/input/splitIdentifiers":    settingField(BackupText, func(s *Settings) *bool { return &s.Translation.Input.SplitIdentifiers }),
-	"/translation/input/stripCommentMarkers": settingField(BackupText, func(s *Settings) *bool { return &s.Translation.Input.StripCommentMarkers }),
-	"/translation/input/stripMarkdown":       settingField(BackupText, func(s *Settings) *bool { return &s.Translation.Input.StripMarkdown }),
-	"/translation/input/flattenNewlines":     settingField(BackupText, func(s *Settings) *bool { return &s.Translation.Input.FlattenNewlines }),
-	"/translation/copyFormats":               settingField(BackupText, func(s *Settings) *[]string { return &s.Translation.CopyFormats }),
+func preferencesOf(s Settings) backupPreferences {
+	return backupPreferences{
+		App:        backupApp{AutoUpdate: s.App.AutoUpdate, TrayClickAction: s.App.TrayClickAction},
+		Appearance: s.Appearance, Selection: s.Selection,
+		Translation: s.Translation, Hotkeys: s.Hotkeys.jsonValues(),
+	}
 }
 
 func (b BackupData) marshalSettings() ([]byte, error) {
-	doc := map[string]any{"schemaVersion": schemaVersion}
-	for path, f := range backupFields {
-		if !b.Sections.Has(f.group) || !b.includes(path) {
-			continue
-		}
-		obj := doc
-		for key := range path.Parent().Tokens() {
-			if obj[key] == nil {
-				obj[key] = map[string]any{}
-			}
-			obj = obj[key].(map[string]any)
-		}
-		value := f.value(&b.Settings)
-		// settings.json stores an explicitly unbound shortcut as null.
-		if f.group == BackupHotkeys && value == "" {
-			value = nil
-		}
-		obj[path.LastToken()] = value
+	var doc struct {
+		SchemaVersion int `json:"schemaVersion"`
+		*backupPreferences
+		Services *ServiceSettings `json:"services,omitzero"`
+		OCR      *backupOCR       `json:"ocr,omitzero"`
 	}
-	return jsonv2.Marshal(doc, jsonv2.Deterministic(true))
+	doc.SchemaVersion = schemaVersion
+	if b.Sections.Has(BackupPreferences) {
+		prefs := preferencesOf(b.Settings)
+		doc.backupPreferences = &prefs
+	}
+	if b.Sections.Has(BackupServices) {
+		doc.Services = &b.Settings.Services
+	}
+	if b.Sections.Has(BackupOCR) {
+		doc.OCR = (*backupOCR)(&b.Settings.OCR)
+	}
+	return jsonv2.Marshal(doc)
+}
+
+// Distinguish an omitted list in a legacy backup from an explicit empty list.
+type backupOCR struct {
+	Engine   string       `json:"engine"`
+	Services []OCRService `json:"services"`
 }
 
 type BackupData struct {
-	Settings    Settings
-	Sections    BackupScope
-	Credentials map[string]string
-	RecoveryID  [32]byte `json:"-"`
-	// Manual exports include every field in each selected group.
-	present            map[jsontext.Pointer]bool
-	serviceErr, ocrErr error
-	engineRef          string
+	Settings                           Settings
+	Sections                           BackupScope
+	Credentials                        map[string]string
+	rawSettings                        []byte
+	noHotkeys, noEngine, noOCRServices bool
+	serviceErr, ocrErr                 error
 }
 
 // Keep service errors scoped to their page so unrelated preferences can
@@ -138,96 +108,107 @@ func (b BackupData) Validate(scope BackupScope) error {
 	return nil
 }
 
-func (b BackupData) includes(path jsontext.Pointer) bool {
-	return b.present == nil || b.present[path]
+func (b BackupData) HasHotkeys() bool     { return b.Sections.Has(BackupPreferences) && !b.noHotkeys }
+func (b BackupData) HasOCREngine() bool   { return b.Sections.Has(BackupOCR) && !b.noEngine }
+func (b BackupData) HasOCRServices() bool { return b.Sections.Has(BackupOCR) && !b.noOCRServices }
+
+// Overlay sparse legacy preferences onto the latest local values. The hotkey
+// document distinguishes a missing shortcut from an explicit null binding.
+func (b BackupData) applyPreferences(cfg *Settings) error {
+	src := b.Settings
+	if b.rawSettings != nil {
+		src = *cfg
+	}
+	prefs := preferencesOf(src)
+	// The JSON decoder may reuse the destination slice during a retry.
+	prefs.Translation.CopyFormats = slices.Clone(prefs.Translation.CopyFormats)
+	if b.rawSettings != nil {
+		if err := jsonv2.Unmarshal(b.rawSettings, &prefs); err != nil {
+			return usermessage.Explain(err, "备份中的偏好设置无效")
+		}
+	}
+	cfg.App.AutoUpdate, cfg.App.TrayClickAction = prefs.App.AutoUpdate, prefs.App.TrayClickAction
+	cfg.Appearance, cfg.Selection = prefs.Appearance, prefs.Selection
+	cfg.Translation, cfg.Hotkeys = prefs.Translation, prefs.Hotkeys.bindings()
+	return nil
 }
 
-func (b BackupData) HasOCREngine() bool {
-	return b.Sections.Has(BackupOCR) && b.includes("/ocr/engine")
-}
-func (b BackupData) HasOCRServices() bool {
-	return b.Sections.Has(BackupOCR) && b.includes("/ocr/services")
-}
-
-// Apply uses the latest local settings, even if they changed after preview.
-func (b BackupData) Apply(local Settings, scope BackupScope) Settings {
+func (b BackupData) Apply(local Settings, scope BackupScope) (Settings, error) {
 	scope &= b.Sections
-	src := b.Settings.Clone()
-	for path, f := range backupFields {
-		if scope.Has(f.group) && b.includes(path) {
-			f.copyTo(&local, &src)
+	if scope.Has(BackupPreferences) {
+		if err := b.applyPreferences(&local); err != nil {
+			return Settings{}, err
 		}
+		local.normalizePreferences()
 	}
-	return local
-}
-
-// A list replacement must restore the engine it referenced. Switching only
-// the engine must leave later additions to the list intact.
-func (scope BackupScope) Undo(before, after Settings) BackupData {
-	undo := BackupData{Settings: before, present: make(map[jsontext.Pointer]bool)}
-	for path, f := range backupFields {
-		if scope.Has(f.group) && !reflect.DeepEqual(f.value(&before), f.value(&after)) {
-			undo.Sections |= f.group
-			undo.present[path] = true
-		}
+	if scope.Has(BackupServices) {
+		local.Services = b.Settings.Services.Clone()
 	}
-	if undo.present["/ocr/services"] {
-		undo.present["/ocr/engine"] = true
+	if scope.Has(BackupOCR) && b.HasOCREngine() {
+		local.OCR.Engine = b.Settings.OCR.Engine
 	}
-	return undo
+	if scope.Has(BackupOCR) && b.HasOCRServices() {
+		local.OCR.Services = slices.Clone(b.Settings.OCR.Services)
+	}
+	return local, nil
 }
 
 func decodeSections(version int, raw []byte) (BackupData, error) {
-	cfg, err := readBackupDocument(version, raw)
-	if err != nil {
-		return BackupData{}, err
+	// Read the service lists once, without filling in missing sections.
+	var doc struct {
+		Version     int                        `json:"schemaVersion"`
+		History     HistorySettings            `json:"history"`
+		App         map[string]json.RawMessage `json:"app"`
+		Appearance  map[string]json.RawMessage `json:"appearance"`
+		Selection   map[string]json.RawMessage `json:"selection"`
+		Translation map[string]json.RawMessage `json:"translation"`
+		Hotkeys     map[string]json.RawMessage `json:"hotkeys"`
+		Services    ServiceSettings            `json:"services"`
+		OCR         backupOCR                  `json:"ocr"`
 	}
-	// Normalization fills missing preferences. Read the original field names
-	// without materializing service lists or prompt text a second time.
-	data := BackupData{Settings: Normalize(cfg), present: make(map[jsontext.Pointer]bool)}
-	if data.Settings.History.RetentionDays != cfg.History.RetentionDays {
-		return BackupData{}, usermessage.New("历史保留期限无效")
+	cfg := Default()
+	doc.History = cfg.History
+	if err := jsonv2.Unmarshal(raw, &doc); err != nil {
+		return BackupData{}, usermessage.Explain(err, "备份中的设置格式无效，请选择其他备份")
 	}
-	data.serviceErr = validateBackupServices(cfg.Services, data.Settings.Services)
-	data.ocrErr = validateBackupOCR(cfg.OCR)
-	d := jsontext.NewDecoder(bytes.NewReader(raw))
-	for d.PeekKind() != 0 {
-		token, err := d.ReadToken()
-		if err != nil {
-			return BackupData{}, fmt.Errorf("read backup field: %w", err)
+	if doc.Version != schemaVersion {
+		return BackupData{}, usermessage.New("不支持此设置版本，请检查备份或升级 Sotto")
+	}
+	data := BackupData{noHotkeys: len(doc.Hotkeys) == 0, noEngine: doc.OCR.Engine == "", noOCRServices: doc.OCR.Services == nil}
+	cfg.History = doc.History
+	if doc.App["autoUpdate"] != nil || doc.App["trayClickAction"] != nil || len(doc.Appearance)+len(doc.Selection)+len(doc.Translation)+len(doc.Hotkeys) > 0 {
+		data.Sections |= BackupPreferences
+		data.rawSettings = raw
+		if err := data.applyPreferences(&cfg); err != nil {
+			return BackupData{}, err
 		}
-		if token.Kind() != '"' || d.PeekKind() == '{' {
-			continue
-		}
-		path := d.StackPointer()
-		if f, ok := backupFields[path]; ok {
-			if d.PeekKind() == 'n' && f.group != BackupHotkeys {
-				return BackupData{}, usermessage.New("备份中的设置格式无效，请选择其他备份")
-			}
-			data.present[path] = true
-			data.Sections |= f.group
-		}
-		if err := d.SkipValue(); err != nil {
-			return BackupData{}, fmt.Errorf("skip backup value: %w", err)
+	}
+	if doc.Services != nil {
+		data.Sections |= BackupServices
+		cfg.Services = doc.Services
+	} else if version == 1 {
+		return BackupData{}, usermessage.New("备份缺少翻译服务列表")
+	}
+	if !data.noEngine || !data.noOCRServices {
+		data.Sections |= BackupOCR
+		cfg.OCR = OCRSettings(doc.OCR)
+		if len(cfg.OCR.Services) == 0 {
+			cfg.OCR.Services = nil
 		}
 	}
 	if data.Sections == 0 {
 		return BackupData{}, usermessage.New("备份中没有可恢复的设置")
 	}
-	// Normalization falls back to a local engine when there is no list.
-	// Only an undo on this device can resolve the original online ID.
-	if data.HasOCREngine() && !data.HasOCRServices() && strings.HasPrefix(cfg.OCR.Engine, "ocr-") {
-		data.engineRef = cfg.OCR.Engine
+	data.Settings = Normalize(cfg)
+	if data.Settings.History.RetentionDays != cfg.History.RetentionDays {
+		return BackupData{}, usermessage.New("历史保留期限无效")
 	}
-	usable := data.Sections
-	if data.serviceErr != nil {
-		usable &^= BackupServices
+	data.serviceErr = validateBackupServices(cfg.Services, data.Settings.Services)
+	data.ocrErr = validateBackupOCR(cfg.OCR)
+	for _, group := range []BackupScope{BackupPreferences, BackupServices, BackupOCR} {
+		if data.Sections.Has(group) && data.Validate(group) == nil {
+			return data, nil
+		}
 	}
-	if data.ocrErr != nil {
-		usable &^= BackupOCR
-	}
-	if usable == 0 {
-		return BackupData{}, data.Validate(data.Sections)
-	}
-	return data, nil
+	return BackupData{}, data.Validate(data.Sections)
 }
