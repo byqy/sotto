@@ -55,21 +55,32 @@ func TestSettingsBackupPasswordOptIn(t *testing.T) {
 
 	settingsScrollClick(t, tt, "备份设置", width, height)
 	settingsClick(t, tt, "同时备份翻译服务凭证")
-	settingsClick(t, tt, "备份密码")
+	settingsClick(t, tt, "设置密码")
+	// Keyboard export must require confirmation and preserve input on return.
 	const password = "sample"
 	tt.Type(password)
 	tt.Frame()
-	if bounds, ok := tt.Find("保存备份"); ok {
-		tt.ClickAt(bounds.X+bounds.W/2, bounds.Y+bounds.H/2)
-	}
+	tt.Key(0, ui.KeyEnter)
+	tt.Frame()
 	drainSettingsTasks(v)
 	if len(passwords) != 1 {
 		t.Fatal("unconfirmed password started an export")
 	}
-	settingsClick(t, tt, "确认密码")
-	tt.Type(password)
+	settingsClick(t, tt, "返回")
+	settingsClick(t, tt, "设置密码")
+	tt.Key(0, ui.KeyTab)
+	// A mismatch must block keyboard submission just like the save button.
+	tt.Type(password + "x")
+	tt.Key(0, ui.KeyEnter)
 	tt.Frame()
-	settingsClick(t, tt, "保存备份")
+	drainSettingsTasks(v)
+	if len(passwords) != 1 {
+		t.Fatal("mismatched passwords started an export")
+	}
+	tt.Key(0, ui.KeyBackspace)
+	tt.Frame()
+	tt.Key(0, ui.KeyEnter)
+	tt.Frame()
 	drainSettingsTasks(v)
 	if len(passwords) != 2 || passwords[1] != password {
 		t.Fatal("encrypted export did not receive the confirmed password")
@@ -176,12 +187,27 @@ func TestBackupScopeSelection(t *testing.T) {
 	click := func(name string) { t.Helper(); settingsClick(t, tt, name); drainSettingsTasks(v); tt.Frame() }
 	settingsScrollClick(t, tt, "备份设置", w, h)
 	backupPreview(t, tt, "backup-export")
+	// Inline password fields used to move the checkbox under the pointer.
+	before, ok := tt.Find("同时备份翻译服务凭证")
 	click("同时备份翻译服务凭证")
+	if after, found := tt.Find("同时备份翻译服务凭证"); !ok || !found || before.Y != after.Y {
+		t.Fatalf("credential checkbox moved from %v to %v", before, after)
+	}
+	backupPreview(t, tt, "backup-credentials")
+	click("设置密码")
 	backupPreview(t, tt, "backup-password")
 	click("备份密码")
 	tt.Type("sample")
 	tt.Frame()
+	click("返回")
+	if _, ok := tt.Find("设置密码"); !ok {
+		t.Fatal("going back lost the credential selection")
+	}
 	click("取消全选")
+	if off, found := tt.Find("同时备份翻译服务凭证"); !found || off.Y != before.Y {
+		t.Fatal("disabling services moved the credential checkbox")
+	}
+	backupPreview(t, tt, "backup-disabled")
 	if bounds, ok := tt.Find("保存备份"); ok {
 		tt.ClickAt(bounds.X+bounds.W/2, bounds.Y+bounds.H/2)
 	}

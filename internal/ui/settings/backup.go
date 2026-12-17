@@ -22,6 +22,7 @@ type backupForm struct {
 	selection        config.BackupSelection
 	savedOnly        bool
 	undo             bool
+	passwordStep     bool
 	password         string
 	repeat           string
 }
@@ -229,11 +230,17 @@ func (v *View) renderBackupForm(c *ui.Context, p settingsPalette) {
 	}
 	restore := f.file != nil
 	unlock := restore && f.data.Sections == 0
+	showPassword := unlock || f.passwordStep
+	configurePassword := !restore && !showPassword && f.selection.Credentials != 0
 	title, action := "备份设置", "保存备份"
 	if unlock {
 		title, action = "解锁备份", "继续"
 	} else if restore {
 		title, action = "从备份恢复", "恢复设置"
+	} else if f.passwordStep {
+		title = "设置备份密码"
+	} else if configurePassword {
+		action = "设置密码"
 	}
 	closeForm := func() {
 		v.mu.Lock()
@@ -245,7 +252,7 @@ func (v *View) renderBackupForm(c *ui.Context, p settingsPalette) {
 	renderServiceDialog(c.Key(title), p, title, false, closeForm, func(_, maxH float32) {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
 			ui.Text(c, title).Grow(1).FontSize(16).FontWeight(600).TextColor(p.fg)
-			if !unlock {
+			if !showPassword {
 				label, next := "全选", f.available.Sections
 				if f.selection.Sections == next {
 					label, next = "取消全选", 0
@@ -253,37 +260,54 @@ func (v *View) renderBackupForm(c *ui.Context, p settingsPalette) {
 				p.button(c.Key("all"), label, false, func() { f.selectSections(next) })
 			}
 		})
-		disabled := false
+		var valid, submitted bool
 		ui.Scroll(c.Key("backup-scroll")).FillWidth().MaxHeight(maxH - 132).Children(func() {
 			ui.Column(c).FillWidth().Gap(9).Children(func() {
-				if !unlock {
-					disabled = !v.renderBackupOptions(c, p, f)
-				}
-				if unlock || (!restore && f.selection.Credentials != 0) {
-					disabled = !f.renderPassword(c, p, unlock) || disabled
+				if showPassword {
+					valid, submitted = f.renderPassword(c, p, unlock)
+				} else {
+					valid = v.renderBackupOptions(c, p, f)
 				}
 			})
 		})
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
 			ui.Spacer(c)
-			p.button(c.Key("cancel"), "取消", false, closeForm)
-			p.saveButton(c.Key("confirm"), action, false, disabled, func() { v.submitBackup(f, unlock) })
+			if f.passwordStep {
+				p.button(c.Key("back"), "返回", false, func() { f.passwordStep = false })
+			} else {
+				p.button(c.Key("cancel"), "取消", false, closeForm)
+			}
+			confirm := func() {
+				if configurePassword {
+					f.passwordStep = true
+					return
+				}
+				v.submitBackup(f, unlock)
+			}
+			p.saveButton(c.Key("confirm"), action, false, !valid, confirm)
+			if submitted && valid {
+				confirm()
+			}
 		})
 	})
 }
 
-func (f *backupForm) renderPassword(c *ui.Context, p settingsPalette, unlock bool) bool {
-	settingsTextInput(c.Key("password"), &f.password).Label("备份密码").Placeholder("备份密码").Password().FillWidth()
+func (f *backupForm) renderPassword(c *ui.Context, p settingsPalette, unlock bool) (valid, submitted bool) {
+	if !unlock {
+		settingsDescription(c, "备份包含服务凭证，恢复时需要输入此密码", p.muted)
+	}
+	password := settingsTextInput(c.Key("password"), &f.password).Label("备份密码").Placeholder("备份密码").Password().FillWidth().AutoFocus()
 	if unlock {
-		return f.password != ""
+		return f.password != "", password.Submitted()
 	}
-	settingsTextInput(c.Key("repeat"), &f.repeat).Label("确认密码").Placeholder("确认密码").Password().FillWidth()
-	help := fmt.Sprintf("密码至少 %d 个字符，忘记密码后无法找回", config.BackupPasswordMin)
+	repeat := settingsTextInput(c.Key("repeat"), &f.repeat).Label("确认密码").Placeholder("确认密码").Password().FillWidth()
 	if f.repeat != "" && f.password != f.repeat {
-		help = "两次输入的密码不一致"
+		settingsDescription(c, "两次输入的密码不一致", p.warning)
+		return false, false
 	}
-	settingsDescription(c, help, p.muted)
-	return config.ValidBackupPassword(f.password) && f.password == f.repeat
+	settingsDescription(c, fmt.Sprintf("密码至少 %d 个字符，忘记密码后无法找回", config.BackupPasswordMin), p.muted)
+	valid = f.password == f.repeat && config.ValidBackupPassword(f.password)
+	return valid, password.Submitted() || repeat.Submitted()
 }
 
 func (v *View) renderBackupOptions(c *ui.Context, p settingsPalette, f *backupForm) bool {
@@ -322,8 +346,18 @@ func (v *View) renderBackupOptions(c *ui.Context, p settingsPalette, f *backupFo
 		settingsDescription(c, "请先保存或放弃「"+dirty+"」的修改，或取消勾选对应功能", p.warning)
 		return false
 	}
-	ui.Checkbox(c.Key("saved-only"), &f.savedOnly, "仅备份已保存的设置，忽略「"+dirty+"」的草稿")
+	backupCheckbox(c.Key("saved-only"), &f.savedOnly, "仅备份已保存的设置，忽略「"+dirty+"」的草稿")
 	return f.selection.Valid() && f.savedOnly
+}
+
+// MyGo sizes the box and check stroke from the theme's spacing unit.
+func backupCheckbox(c *ui.Context, checked *bool, label string) ui.Element {
+	base := c.Theme()
+	compact := *base
+	compact.Spacing = 3.5
+	c.SetTheme(&compact)
+	defer c.SetTheme(base)
+	return ui.Checkbox(c, checked, label).Gap(8).MinHeight(20)
 }
 
 func (f *backupForm) selectSections(scope config.BackupScope) {
@@ -331,12 +365,12 @@ func (f *backupForm) selectSections(scope config.BackupScope) {
 		f.selection.ReplaceServices = false
 	}
 	f.selection.Sections = scope
-	f.selection.Credentials &= scope
-	f.clearUnusedPassword()
+	f.selectCredentials(f.selection.Credentials & scope)
 }
 
-func (f *backupForm) clearUnusedPassword() {
-	if f.selection.Credentials == 0 {
+func (f *backupForm) selectCredentials(scope config.BackupScope) {
+	f.selection.Credentials = scope
+	if scope == 0 {
 		f.password, f.repeat = "", ""
 	}
 }
@@ -348,14 +382,19 @@ func (f *backupForm) renderSections(c *ui.Context, p settingsPalette) {
 	if restore {
 		verb = "恢复"
 	}
-	ui.Column(c.Key("groups")).FillWidth().Radius(9).Background(p.card).Border(1, p.border).Padding(6, 12).Children(func() {
+	ui.Column(c.Key("groups")).FillWidth().Radius(9).Background(p.card).Border(1, p.border).Padding(4, 14).Children(func() {
+		first := true
 		for _, g := range backupGroups {
 			if !f.available.Sections.Has(g.scope) {
 				continue
 			}
+			if !first {
+				ui.Box(c).FillWidth().Height(1).Background(p.border)
+			}
+			first = false
 			on := sel.Sections.Has(g.scope)
-			ui.Row(c.Key(g.name)).FillWidth().AlignItems(ui.Center).Gap(8).Padding(5, 0).Children(func() {
-				if ui.Checkbox(c.Key("group"), &on, g.name).Label(verb + g.name).Changed() {
+			ui.Row(c.Key(g.name)).FillWidth().AlignItems(ui.Center).Gap(12).Padding(7, 0).Children(func() {
+				if backupCheckbox(c.Key("group"), &on, g.name).Width(94).Shrink(0).Label(verb + g.name).Changed() {
 					f.selectSections(sel.Sections ^ g.scope)
 				}
 				help := g.help
@@ -368,18 +407,17 @@ func (f *backupForm) renderSections(c *ui.Context, p settingsPalette) {
 				if restore && g.scope == config.BackupHotkeys && f.file.Platform != runtime.GOOS {
 					help = "跨系统恢复，建议保留本机快捷键"
 				}
-				settingsDescription(c, help, p.muted).Grow(1).MinWidth(0).TextAlign(ui.End)
+				settingsDescription(c, help, p.muted).Grow(1).MinWidth(0)
 			})
-			if on && f.available.Credentials.Has(g.scope) {
+			if f.available.Credentials.Has(g.scope) {
 				include := sel.Credentials.Has(g.scope)
 				label := "同时备份" + g.name + "凭证"
 				if restore {
 					label = "使用备份中的" + g.name + "凭证"
 				}
-				ui.Row(c.Key(g.name+"凭证")).FillWidth().Padding(0, 0, 5, 23).Children(func() {
-					if ui.Checkbox(c, &include, label).Changed() {
-						sel.Credentials ^= g.scope
-						f.clearUnusedPassword()
+				ui.Row(c.Key(g.name+"凭证")).FillWidth().Padding(0, 0, 8, 22).Children(func() {
+					if backupCheckbox(c, &include, label).Disabled(!on).Changed() && on {
+						f.selectCredentials(sel.Credentials ^ g.scope)
 					}
 				})
 			}
@@ -387,7 +425,9 @@ func (f *backupForm) renderSections(c *ui.Context, p settingsPalette) {
 	})
 	if !restore {
 		settingsDescription(c, "不含翻译历史、本地词典、开机自启和历史记录设置。", p.muted)
-		if sel.Credentials == 0 && sel.Sections.Has(config.BackupBehavior|config.BackupKeyGroups) {
+		if sel.Credentials != 0 {
+			settingsDescription(c, "备份文件将使用密码加密", p.muted)
+		} else {
 			settingsDescription(c, "文件未加密，分享前请检查服务地址和提示词等私密内容。", p.muted)
 		}
 		return
@@ -401,7 +441,7 @@ func (f *backupForm) renderSections(c *ui.Context, p settingsPalette) {
 		} else if ocrList {
 			label = "替换文字识别服务列表"
 		}
-		ui.Checkbox(c.Key("replace"), &sel.ReplaceServices, label)
+		backupCheckbox(c.Key("replace"), &sel.ReplaceServices, label)
 		if sel.ReplaceServices {
 			help := "移除本机独有的服务配置，保留系统密钥环中的凭证。"
 			if f.undo {
