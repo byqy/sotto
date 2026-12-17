@@ -49,8 +49,11 @@ On both platforms, use a disposable OS account with test credentials and a tempo
 - Upgrade from v0.3.11 with recording off, unlimited retention, a cleared shortcut and a custom service. Restart twice and verify the preferences and service order survive in one `settings.json`.
 - Export a settings-only backup and a backup with credentials. Verify each save dialog adds the extension once. Try an incorrect password, then the original six-character password. Cancel at each confirmation and verify the settings and keys remain unchanged.
 - Restore a backup with a different OpenAI endpoint twice, keeping the local key. Restart and check that the local address remains. Repeat with credential replacement and verify the imported address and key are paired. Check that the recovery snapshot contains no credentials.
-- Restore a backup from the same platform and check that **保留本机快捷键** starts unchecked. Transfer a backup between Windows and macOS in each direction and verify it starts checked. Restore once with local shortcuts, then uncheck it and verify compatible bindings use the target platform’s modifier names.
-- Restore a shorter history retention period and verify that declining deletion leaves history and settings intact.
+- Export text processing alone. Check that the file contains no endpoints, prompts, or shortcuts. Toggle only Markdown stripping, restore the file twice, then change newline flattening and the theme. Undo the restore. Only the Markdown setting should revert to its pre-restore value.
+- Verify **快捷键** starts selected on the same platform and unselected across Windows and macOS. Opt in and check compatible bindings. On registration failure, deselect shortcuts and retry the other groups.
+- Restore a legacy v0.4.0 backup. Check that OCR is absent from the selection and the online engine stays active. Verify startup and history preferences remain local, even with shorter retention in the file.
+- Restore both translation and OCR settings with only one credential group. Try merging and replacing the service lists. Check that a keyless DeepL entry can be repaired under **待配置**. Verify that the selected online OCR engine resumes after restart with matching local or restored credentials. With missing credentials, verify that the service stays editable and the local engine is selected.
+- On Windows, keep a disposable custom service key in the OS vault but remove the corresponding settings from the test profile. Restore the settings-only backup twice. Confirm one pending service remains after restarting, and testing it never sends the old key to the imported address.
 
 ## Translation History
 

@@ -24,14 +24,14 @@ const (
 	BackupExtension   = "sotto-backup"
 	BackupPasswordMin = 6
 	backupFormat      = "sotto-settings"
-	backupVersion     = 1
+	backupVersion     = 2
 	maxBackupSize     = 8 << 20
 )
 
 // BackupFile holds the selected document so the file cannot change between
 // the password prompt, preview and restore.
 type BackupFile struct {
-	plain      *Settings
+	plain      *BackupData
 	Format     string          `json:"format"`
 	Version    int             `json:"version"`
 	CreatedAt  time.Time       `json:"createdAt,omitzero"`
@@ -42,13 +42,16 @@ type BackupFile struct {
 	Ciphertext []byte          `json:"ciphertext,omitempty"`
 }
 
-func newBackup(cfg Settings, appVersion string) (BackupFile, error) {
-	data, err := json.Marshal(cfg)
+func (b BackupData) newBackup(appVersion string) (BackupFile, error) {
+	if b.Sections == 0 || b.Sections&^BackupAll != 0 {
+		return BackupFile{}, usermessage.New("请选择要备份的功能")
+	}
+	data, err := b.marshalSettings()
 	if err != nil {
 		return BackupFile{}, fmt.Errorf("encode backup settings: %w", err)
 	}
 	// Both automatic and manual recovery points must pass the import checks.
-	if _, err := decodeBackupSettings(data); err != nil {
+	if _, err := decodeSections(backupVersion, data); err != nil {
 		return BackupFile{}, fmt.Errorf("validate exported settings: %w", err)
 	}
 	return BackupFile{AppVersion: appVersion, CreatedAt: time.Now().UTC(), Format: backupFormat, Version: backupVersion, Platform: runtime.GOOS, Settings: data}, nil
@@ -73,8 +76,8 @@ func ValidBackupPassword(password string) bool {
 
 // StagePreviousSettings keeps the prior recovery point intact until restore commits.
 // If promotion fails the staged file is itself a usable, settings-only backup.
-func StagePreviousSettings(dir string, cfg Settings, appVersion string) (string, error) {
-	file, err := newBackup(cfg, appVersion)
+func (b BackupData) StagePreviousSettings(dir, appVersion string) (string, error) {
+	file, err := b.newBackup(appVersion)
 	if err != nil {
 		return "", err
 	}
@@ -85,11 +88,11 @@ func StagePreviousSettings(dir string, cfg Settings, appVersion string) (string,
 	return stageFile(dir, "settings-before-restore-*."+BackupExtension, data)
 }
 
-func SaveBackup(path string, cfg Settings, credentials map[string]string, password, appVersion string) error {
+func SaveBackup(path string, cfg Settings, scope BackupScope, credentials map[string]string, password, appVersion string) error {
 	if !strings.EqualFold(filepath.Ext(path), "."+BackupExtension) {
 		return usermessage.New("请选择 .sotto-backup 文件")
 	}
-	file, err := newBackup(cfg, appVersion)
+	file, err := (BackupData{Settings: cfg, Sections: scope}).newBackup(appVersion)
 	if err != nil {
 		return err
 	}
@@ -155,7 +158,7 @@ func OpenBackup(path string) (*BackupFile, error) {
 	if err := jsonv2.Unmarshal(data, &file); err != nil || file.Format != backupFormat {
 		return nil, usermessage.New("请选择有效的 Sotto 备份文件")
 	}
-	if file.Version != backupVersion || (file.Platform != "windows" && file.Platform != "darwin") {
+	if (file.Version != 1 && file.Version != backupVersion) || (file.Platform != "windows" && file.Platform != "darwin") {
 		return nil, usermessage.New("当前版本不支持此备份格式")
 	}
 	if file.Encrypted() {
@@ -166,7 +169,7 @@ func OpenBackup(path string) (*BackupFile, error) {
 		if len(file.Salt) != 0 {
 			return nil, usermessage.New("备份格式无效")
 		}
-		cfg, err := decodeBackupSettings(file.Settings)
+		cfg, err := decodeSections(file.Version, file.Settings)
 		if err != nil {
 			return nil, fmt.Errorf("decode backup settings: %w", err)
 		}
@@ -175,48 +178,61 @@ func OpenBackup(path string) (*BackupFile, error) {
 	return &file, nil
 }
 
-func (f *BackupFile) Decode(password string) (Settings, map[string]string, error) {
+func (f *BackupFile) Decode(password string) (BackupData, error) {
 	if !f.Encrypted() {
 		if f.plain == nil {
-			return Settings{}, nil, usermessage.New("备份缺少有效设置")
+			return BackupData{}, usermessage.New("备份缺少有效设置")
 		}
-		return f.plain.Clone(), nil, nil
+		data := *f.plain
+		data.Settings = data.Settings.Clone()
+		return data, nil
 	}
 	aead, err := backupCipher(password, f.Salt)
 	if err != nil {
-		return Settings{}, nil, err
+		return BackupData{}, err
 	}
 	data, err := aead.Open(nil, nil, f.Ciphertext, f.associatedData())
 	if err != nil {
-		return Settings{}, nil, ErrBackupUnlock
+		return BackupData{}, ErrBackupUnlock
 	}
 	defer clear(data)
 	var payload backupPayload
 	if err := jsonv2.Unmarshal(data, &payload); err != nil || payload.Settings == nil {
-		return Settings{}, nil, usermessage.New("加密备份缺少有效设置")
+		return BackupData{}, usermessage.New("加密备份缺少有效设置")
 	}
-	cfg, err := decodeBackupSettings(payload.Settings)
+	cfg, err := decodeSections(f.Version, payload.Settings)
 	if err != nil {
-		return Settings{}, nil, fmt.Errorf("decode encrypted settings: %w", err)
+		return BackupData{}, fmt.Errorf("decode encrypted settings: %w", err)
 	}
-	return cfg, payload.Credentials, nil
+	cfg.Credentials = payload.Credentials
+	return cfg, nil
 }
 
-func decodeBackupSettings(data []byte) (Settings, error) {
-	// Inherit missing preferences, but never infer a version or enable the
-	// fresh-install services when a backup omits its service list.
+func decodeBackupSettings(version int, data []byte) (Settings, error) {
+	// A v1 backup always contained services. A v2 backup may omit them.
 	cfg := Default()
 	cfg.SchemaVersion = 0
-	cfg.Services = nil
+	if version == 1 {
+		cfg.Services = nil
+	}
 	if err := jsonv2.Unmarshal(data, (*settingsDocument)(&cfg)); err != nil {
 		return Settings{}, usermessage.Explain(err, "备份中的设置格式无效，请选择其他备份")
 	}
 	if cfg.SchemaVersion != schemaVersion {
 		return Settings{}, usermessage.New("不支持此设置版本，请检查备份或升级 Sotto")
 	}
-	if cfg.Services == nil {
+	if version == 1 && cfg.Services == nil {
 		return Settings{}, usermessage.New("备份缺少翻译服务列表")
 	}
+	// Keep the in-memory empty list consistent with settings.json, where
+	// empty OCR lists are omitted. The backup tracks presence separately.
+	if len(cfg.OCR.Services) == 0 {
+		cfg.OCR.Services = nil
+	}
+	return validateBackupSettings(cfg)
+}
+
+func validateBackupSettings(cfg Settings) (Settings, error) {
 	if err := cfg.validateStored(); err != nil {
 		return Settings{}, err
 	}

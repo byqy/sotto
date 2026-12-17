@@ -66,8 +66,29 @@ func TestOCRBackupKeys(t *testing.T) {
 	vision := config.NewOCRService(config.OCROpenAI)
 	unknown := config.NewOCRService("future")
 	cfg.OCR.Services = []config.OCRService{vision, unknown}
-	names := BackupNames(cfg)
-	if !slices.Contains(names, vision.ID+"-secret") || len(ForOCR(unknown)) != 0 {
+	names := BackupKeysFor(cfg, config.BackupAll)
+	if names[vision.ID+"-secret"] != config.BackupOCR || len(ForOCR(unknown)) != 0 {
 		t.Fatal("incorrect OCR credential scope")
+	}
+}
+
+func TestBackupNamesByFeature(t *testing.T) {
+	// Using the same provider for translation and OCR must not cross key stores.
+	cfg := config.Default()
+	vision := config.NewOCRService(config.OCRBaidu)
+	cfg.OCR.Services = []config.OCRService{vision}
+	ocr, translation := BackupKeysFor(cfg, config.BackupOCR), BackupKeysFor(cfg, config.BackupServices)
+	if len(ocr) != 2 || ocr[vision.ID+"-access"] != config.BackupOCR || ocr[vision.ID+"-secret"] != config.BackupOCR {
+		t.Fatal("OCR export would read unrelated credentials")
+	}
+	if len(translation) != len(ForServices(cfg.Services.IDs()...)) || translation[BaiduKey] != config.BackupServices || translation[vision.ID+"-secret"] != 0 {
+		t.Fatal("translation export would read unrelated credentials")
+	}
+	credentials := map[string]string{BaiduKey: "translation"}
+	if BackupKeysFor(cfg, config.BackupAll).Present(credentials) != config.BackupServices || ocr.Present(credentials) != 0 {
+		t.Fatal("missing OCR credentials counted as exported")
+	}
+	if len(BackupKeysFor(cfg, config.BackupAll&^config.BackupKeyGroups)) != 0 {
+		t.Fatal("preferences export accessed the keyring")
 	}
 }

@@ -43,7 +43,7 @@
 - Pure-Go Native UI: Built with `CGO_ENABLED=0` with no bundled browser runtime—the system WebView (WebView2 on Windows) is loaded only on demand when viewing an imported MDict entry. Runs as a menu-bar accessory with no Dock icon on macOS; non-activating result overlays stay out of your focus and dismiss automatically on blur.
 - Clipboard-Friendly Selection: Reads selected text via OS accessibility APIs (Windows UIA / macOS AX) first, preserving your existing clipboard whenever possible; optional clipboard protection skips simulated copy when a full backup cannot be prepared.
 - Screen OCR runs locally by default. Windows defaults to the bundled PP-OCR and falls back to Windows OCR if initialization fails. You can also select Windows OCR directly in Settings → 文字识别 (Text Recognition). macOS defaults to Apple Vision.
-- Under Settings → 文字识别 (Text Recognition), add an OpenAI-compatible vision model, Baidu OCR, Tencent Cloud OCR, or Volcengine OCR. OCR credentials are separate from translation credentials. Testing sends a bundled sample. Once you select an online service, both Screen OCR and Screenshot Translation send the selected crop to that service. Charges may apply. Restoring a backup requires reactivating online OCR.
+- Under Settings → 文字识别 (Text Recognition), add an OpenAI-compatible vision model, Baidu OCR, Tencent Cloud OCR, or Volcengine OCR. OCR credentials are separate from translation credentials. Testing sends a bundled sample. Once you select an online service, both Screen OCR and Screenshot Translation send the selected crop to that service. Charges may apply.
 - A bundled offline dictionary gives instant phonetics and Chinese definitions for single English words, and you can import local MDX/MDD dictionaries under Settings → Translation Services → Dictionary to render full entries with companion styles and audio.
 - Zero Telemetry & OS Keyring: Zero analytics or tracking; API keys live securely in Windows Credential Manager or macOS Keychain.
 
@@ -103,11 +103,13 @@ If the buttons overlap, turn off Sotto’s selection button in **Settings → Tr
 
 ## Back up and restore settings
 
-Go to **Settings → General → Settings Backup** and click **Back Up Settings**. On your new computer, choose **Restore from Backup** and open the saved `.sotto-backup` file. Backups include preferences, shortcuts, translation services, and OCR settings. They exclude translation history and local dictionaries.
+Go to **Settings → General → Settings Backup** and choose **Back Up Settings**. General, translation behavior, translation services, OCR, shortcuts, and text processing are all selected by default. Select what to save. When you open the `.sotto-backup` file with **Restore from Backup**, you can choose a subset again.
 
-- When moving between Windows and macOS, Sotto selects **Keep local shortcuts** by default. Clear this checkbox to use the shortcuts from the backup.
-- Sotto excludes **service credentials** by default. To transfer API keys and other credentials, turn on **Include service credentials** and set a backup password. If credentials conflict during restore, you can keep the local credentials or overwrite them.
-- Sotto automatically backs up your current settings before restoring. To revert, click **Restore This Backup** on the same page. This automatic backup excludes credentials, so it cannot recover overwritten keys.
+- **Credentials** are excluded by default. Select translation and OCR credentials separately and set one password to encrypt the entire file. Check service addresses and prompts before sharing a plain backup.
+- **Restoring services** keeps local-only services unless you choose to replace the list. Resolve credential conflicts per service. Sotto never sends a local key to a different imported address. Add missing translation keys under **翻译服务 → 待配置**. Restoring OCR settings automatically selects the backed-up online engine when its required credentials are available. Otherwise, Sotto keeps the service settings and uses local OCR.
+- **Shortcuts** are unchecked by default when moving between Windows and macOS. Translation history, local dictionaries, startup preferences, and history settings stay on the device.
+- **Restore This Backup** reverts only the individual preferences and shortcuts changed by the last restore. The translation service list rolls back as a whole. The OCR engine and its service list roll back together. Sotto keeps one automatic backup. It excludes credentials and cannot recover overwritten keys.
+- Plain and encrypted backups from earlier versions are supported. Opening a new backup requires a version that supports selective backups.
 
 ## Download & Installation
 

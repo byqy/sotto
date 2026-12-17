@@ -395,7 +395,7 @@ func (v *View) renderOCRDeletion(c *ui.Context, p settingsPalette, s config.OCRS
 	cancel := func() { v.confirmOCRDeletion(editor, false) }
 	shared.ConfirmDialog(c.Key("ocr-delete"), &open, shared.ConfirmDialogOptions{
 		Title:        "删除「" + s.DisplayName() + "」？",
-		Message:      "将删除此服务和系统密钥环中的凭证。如正在使用，将切回本机识别。",
+		Message:      "将删除此服务及其在系统密钥环中的凭证，若正在使用该服务，将切回本机识别。",
 		CancelLabel:  "取消",
 		ConfirmLabel: "确认删除",
 		Colors:       shared.ConfirmDialogColors{Dark: p.dark, Panel: p.panel, Border: p.border, Text: p.fg, Muted: p.muted},

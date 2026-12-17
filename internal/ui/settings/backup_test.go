@@ -6,24 +6,37 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-	"time"
 
 	"github.com/egoist/mygo/ui"
 
 	"sotto/internal/config"
+	"sotto/internal/keys"
 )
+
+func testBackupFile(t *testing.T, scope config.BackupScope, password string) *config.BackupFile {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "test.sotto-backup")
+	if err := config.SaveBackup(path, config.Default(), scope, nil, password, "test"); err != nil {
+		t.Fatal(err)
+	}
+	file, err := config.OpenBackup(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return file
+}
 
 func TestSettingsBackupPasswordOptIn(t *testing.T) {
 	// An ordinary backup must not ask for or pass a password. Including credentials
 	// must wait until the password has been entered twice.
 	var passwords []string
 	v := NewView(TabGeneral, config.Default(), Actions{
-		ExportBackup: func(_ context.Context, password string) (bool, error) {
+		ExportBackup: func(_ context.Context, _ config.BackupSelection, password string) (string, error) {
 			passwords = append(passwords, password)
-			return true, nil
+			return "已保存", nil
 		},
 		OpenBackup: func(context.Context) (*config.BackupFile, error) { return nil, nil },
-		RestoreBackup: func(context.Context, *config.BackupFile, string) (string, error) {
+		RestoreBackup: func(context.Context, config.BackupData, config.BackupSelection) (string, error) {
 			t.Error("export invoked restore")
 			return "", nil
 		},
@@ -41,7 +54,7 @@ func TestSettingsBackupPasswordOptIn(t *testing.T) {
 	}
 
 	settingsScrollClick(t, tt, "备份设置", width, height)
-	settingsClick(t, tt, "切换是否包含服务凭证")
+	settingsClick(t, tt, "同时备份翻译服务凭证")
 	settingsClick(t, tt, "备份密码")
 	const password = "sample"
 	tt.Type(password)
@@ -66,16 +79,14 @@ func TestSettingsBackupPasswordOptIn(t *testing.T) {
 func TestSettingsBackupRetriesOnlyUnlockErrors(t *testing.T) {
 	// A storage failure after unlock used to send the user back to password entry.
 	attempt := 0
+	file := testBackupFile(t, config.BackupAll, "password")
 	v := NewView(TabGeneral, config.Default(), Actions{
 		OpenBackup: func(context.Context) (*config.BackupFile, error) {
-			return &config.BackupFile{Ciphertext: []byte{1}}, nil
+			return file, nil
 		},
-		ExportBackup: func(context.Context, string) (bool, error) { return false, nil },
-		RestoreBackup: func(context.Context, *config.BackupFile, string) (string, error) {
+		ExportBackup: func(context.Context, config.BackupSelection, string) (string, error) { return "", nil },
+		RestoreBackup: func(context.Context, config.BackupData, config.BackupSelection) (string, error) {
 			attempt++
-			if attempt == 1 {
-				return "", config.ErrBackupUnlock
-			}
 			return "", errors.New("disk unavailable")
 		},
 	})
@@ -85,29 +96,32 @@ func TestSettingsBackupRetriesOnlyUnlockErrors(t *testing.T) {
 	settingsScrollClick(t, tt, "从备份恢复", width, height)
 	drainSettingsTasks(v)
 	tt.Frame()
-	for range 2 {
+	for _, pwd := range []string{"incorrect", "password"} {
 		settingsClick(t, tt, "备份密码")
-		tt.Type("password")
+		tt.Type(pwd)
 		tt.Frame()
 		settingsClick(t, tt, "继续")
 		drainSettingsTasks(v)
 		tt.Frame()
 	}
-	if _, ok := tt.Find("备份密码"); ok || attempt != 2 {
+	settingsClick(t, tt, "恢复设置")
+	drainSettingsTasks(v)
+	tt.Frame()
+	if _, ok := tt.Find("备份密码"); ok || attempt != 1 {
 		t.Fatal("non-password error restarted the unlock dialog")
 	}
 }
 
 func TestRestorePreviousSettings(t *testing.T) {
 	// The recovery point must go through the normal restore flow without opening a picker.
-	file := &config.BackupFile{CreatedAt: time.Date(2026, 12, 12, 15, 30, 0, 0, time.Local)}
+	file := testBackupFile(t, config.BackupText, "")
 	restored := false
 	v := NewView(TabGeneral, config.Default(), Actions{
-		ExportBackup:   func(context.Context, string) (bool, error) { return false, nil },
+		ExportBackup:   func(context.Context, config.BackupSelection, string) (string, error) { return "", nil },
 		OpenBackup:     func(context.Context) (*config.BackupFile, error) { t.Error("opened file picker"); return nil, nil },
 		PreviousBackup: func(context.Context) (*config.BackupFile, error) { return file, nil },
-		RestoreBackup: func(_ context.Context, got *config.BackupFile, password string) (string, error) {
-			restored = got == file && password == ""
+		RestoreBackup: func(_ context.Context, got config.BackupData, selection config.BackupSelection) (string, error) {
+			restored = got.Sections == config.BackupText && selection.Sections == config.BackupText
 			return "", nil
 		},
 	})
@@ -119,13 +133,156 @@ func TestRestorePreviousSettings(t *testing.T) {
 	settingsScrollClick(t, tt, "恢复此备份", width, height)
 	drainSettingsTasks(v)
 	tt.Frame()
+	settingsClick(t, tt, "恢复设置")
+	drainSettingsTasks(v)
+	tt.Frame()
 	if !restored {
 		t.Fatal("snapshot was not restored")
 	}
+	backupPreview(t, tt, "previous")
+}
+
+func backupPreview(t *testing.T, tt *ui.Tester, name string) {
+	t.Helper()
 	if output := os.Getenv("SOTTO_SETTINGS_PREVIEW"); output != "" {
 		if err := os.MkdirAll(output, 0755); err != nil {
 			t.Fatal(err)
 		}
-		writeSettingsPreview(t, tt, filepath.Join(output, "previous.png"))
+		writeSettingsPreview(t, tt, filepath.Join(output, name+".png"))
+	}
+}
+
+func TestBackupScopeSelection(t *testing.T) {
+	// Dropping a group must also clear its credential choice, even after selecting it again.
+	var saved, restored config.BackupSelection
+	file := testBackupFile(t, config.BackupText|config.BackupServices, "")
+	v := NewView(TabGeneral, config.Default(), Actions{
+		ExportBackup: func(_ context.Context, choice config.BackupSelection, pw string) (string, error) {
+			if pw != "" {
+				t.Error("unencrypted export retained a password")
+			}
+			saved = choice
+			return "已保存", nil
+		},
+		OpenBackup: func(context.Context) (*config.BackupFile, error) { return file, nil },
+		RestoreBackup: func(_ context.Context, _ config.BackupData, choice config.BackupSelection) (string, error) {
+			restored = choice
+			return "已恢复设置", nil
+		},
+	})
+	defer v.Dispose()
+	const w, h = 820, 590
+	tt := ui.NewTester(v.Render, w, h)
+	click := func(name string) { t.Helper(); settingsClick(t, tt, name); drainSettingsTasks(v); tt.Frame() }
+	settingsScrollClick(t, tt, "备份设置", w, h)
+	backupPreview(t, tt, "backup-export")
+	click("同时备份翻译服务凭证")
+	backupPreview(t, tt, "backup-password")
+	click("备份密码")
+	tt.Type("sample")
+	tt.Frame()
+	click("取消全选")
+	if bounds, ok := tt.Find("保存备份"); ok {
+		tt.ClickAt(bounds.X+bounds.W/2, bounds.Y+bounds.H/2)
+	}
+	drainSettingsTasks(v)
+	if saved.Sections != 0 {
+		t.Fatal("exported empty selection")
+	}
+	click("备份翻译服务")
+	click("备份文本处理")
+	click("保存备份")
+	if saved.Sections != (config.BackupText|config.BackupServices) || saved.Credentials != 0 {
+		t.Fatalf("unexpected selection %+v", saved)
+	}
+	settingsScrollClick(t, tt, "从备份恢复", w, h)
+	drainSettingsTasks(v)
+	tt.Frame()
+	if _, ok := tt.Find("恢复快捷键"); ok {
+		t.Fatal("offered shortcuts from a backup without them")
+	}
+	backupPreview(t, tt, "backup-import")
+	// Replacement consent must not survive a change to the service selection.
+	click("替换所选服务列表，移除本机独有的服务")
+	click("恢复翻译服务")
+	click("恢复设置")
+	if restored != (config.BackupSelection{Sections: config.BackupText}) {
+		t.Fatalf("unexpected restore %+v", restored)
+	}
+}
+
+func TestBackupCredentialSelection(t *testing.T) {
+	// Unlocking should not force both sets of credentials onto this machine.
+	cfg := config.Default()
+	cfg.OCR.Services = []config.OCRService{config.NewOCRService(config.OCRBaidu)}
+	cfg.OCR.Engine = cfg.OCR.Services[0].ID
+	path := filepath.Join(t.TempDir(), "encrypted.sotto-backup")
+	creds := map[string]string{keys.DeeplKey: "translation", "ocr-baidu-secret": "ocr", "ocr-baidu-access": "example"}
+	if err := config.SaveBackup(path, cfg, config.BackupKeyGroups, creds, "password", "test"); err != nil {
+		t.Fatal(err)
+	}
+	var restored config.BackupSelection
+	v := NewView(TabGeneral, config.Default(), Actions{
+		OpenBackup: func(context.Context) (*config.BackupFile, error) { return config.OpenBackup(path) },
+		RestoreBackup: func(_ context.Context, _ config.BackupData, choice config.BackupSelection) (string, error) {
+			restored = choice
+			return "已恢复设置", nil
+		},
+	})
+	defer v.Dispose()
+	tt := ui.NewTester(v.Render, 860, 660)
+	v.openBackup()
+	drainSettingsTasks(v)
+	tt.Frame()
+	settingsClick(t, tt, "备份密码")
+	tt.Type("password")
+	tt.Frame()
+	settingsClick(t, tt, "继续")
+	drainSettingsTasks(v)
+	tt.Frame()
+	backupPreview(t, tt, "backup-ocr")
+	settingsClick(t, tt, "使用备份中的文字识别凭证")
+	settingsClick(t, tt, "替换所选服务列表，移除本机独有的服务")
+	settingsClick(t, tt, "恢复设置")
+	drainSettingsTasks(v)
+	if restored.Sections != config.BackupKeyGroups || restored.Credentials != config.BackupServices || !restored.ReplaceServices {
+		t.Fatalf("unexpected selection %+v", restored)
+	}
+}
+
+func TestRestorePendingAccount(t *testing.T) {
+	// A restored DeepL account used to disappear until the user added it again.
+	cfg := config.Default()
+	cfg.Services.Find("deepl").HasAccount = true
+	var saved string
+	v := NewView(TabServices, cfg, Actions{
+		GetSettings: func() config.Settings { return cfg },
+		Credentials: func(string) (CredentialStatus, error) {
+			if saved != "" {
+				return CredentialStatus{Stored: []string{keys.DeeplKey}, Configured: []string{"deepl"}}, nil
+			}
+			return CredentialStatus{}, nil
+		},
+		SaveService: func(name string, changes ServiceChanges) (ServiceSaveResult, error) {
+			if name == "deepl" {
+				saved = changes.Credentials[keys.DeeplKey]
+			}
+			return ServiceSaveResult{}, nil
+		},
+	})
+	defer v.Dispose()
+	drainSettingsTasks(v)
+	tt := ui.NewTester(v.Render, 960, 720)
+	settingsClick(t, tt, "DeepL")
+	if _, ok := tt.Find("启用DeepL"); ok {
+		t.Fatal("account was usable without a key")
+	}
+	settingsClick(t, tt, "编辑API Key")
+	tt.Type("sample")
+	settingsClick(t, tt, "保存配置")
+	drainSettingsTasks(v)
+	tt.Frame()
+	if _, ok := tt.Find("启用DeepL"); !ok || saved != "sample" {
+		t.Fatal("account could not be repaired in place")
 	}
 }

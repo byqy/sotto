@@ -96,9 +96,9 @@ func TestSettingsPlatformPreferencesPreview(t *testing.T) {
 						SaveGlobalInstructions: func(string) error { return nil },
 						SaveHistory:            func(config.HistorySettings, int64) error { return nil },
 						ClearHistory:           func() error { return nil },
-						ExportBackup:           func(context.Context, string) (bool, error) { return false, nil },
+						ExportBackup:           func(context.Context, config.BackupSelection, string) (string, error) { return "", nil },
 						OpenBackup:             func(context.Context) (*config.BackupFile, error) { return nil, nil },
-						RestoreBackup:          func(context.Context, *config.BackupFile, string) (string, error) { return "", nil },
+						RestoreBackup:          func(context.Context, config.BackupData, config.BackupSelection) (string, error) { return "", nil },
 					})
 					defer v.Dispose()
 					height := 700

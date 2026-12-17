@@ -65,7 +65,7 @@ func TestOCRCredentialTransaction(t *testing.T) {
 }
 
 func TestOCRBackupEndpoint(t *testing.T) {
-	// A restored endpoint must not inherit a saved key or activate an upload.
+	// A different URL must not inherit the old key, but its own approved key restores activation.
 	a, k := ocrApp(t)
 	s := config.NewOCRService(config.OCROpenAI)
 	s.Name, s.Model = "Example", "model"
@@ -86,26 +86,77 @@ func TestOCRBackupEndpoint(t *testing.T) {
 	if err := a.saveOCR(edit); err == nil {
 		t.Fatal("changed endpoint without reentering key")
 	}
-	if !slices.Contains(keys.BackupNames(next), key) {
+	if keys.BackupKeysFor(next, config.BackupAll)[key] != config.BackupOCR {
 		t.Fatal("missing backup key")
 	}
-	if _, err := a.commitSettingsBackup(t.Context(), next, nil, backupChoices{}); err != nil {
+	if _, err := a.commitSettingsBackup(t.Context(), fullBackup(next, nil), backupChoices{scope: config.BackupAll}); err != nil {
 		t.Fatal(err)
 	}
-	if a.cfg.OCR.Engine == s.ID || a.cfg.OCR.Services[0] != s {
+	if a.cfg.OCR.Engine != config.Default().OCR.Engine || a.cfg.OCR.Services[0] != s {
 		t.Fatal("unsafe plain restore")
 	}
+	// After repair, a repeat import should select the isolated service.
+	alias := a.cfg.OCR.Services[1]
+	k.values[keys.ForOCR(alias)[0]] = "repaired"
+	if _, err := a.commitSettingsBackup(t.Context(), fullBackup(next, nil), backupChoices{scope: config.BackupOCR}); err != nil || a.cfg.OCR.Engine != alias.ID {
+		t.Fatalf("lost the repaired engine on reimport: %v", err)
+	}
 	incoming := map[string]string{key: "new-key"}
-	_, err := a.commitSettingsBackup(t.Context(), next, incoming, backupChoices{})
+	_, err := a.commitSettingsBackup(t.Context(), fullBackup(next, incoming), backupChoices{scope: config.BackupAll})
 	var conflicts backupCredentialConflicts
 	if !errors.As(err, &conflicts) || !slices.Equal(conflicts, []string{s.ID}) {
 		t.Fatalf("expected OCR key conflict, got %v", err)
 	}
-	if _, err := a.commitSettingsBackup(t.Context(), next, incoming, backupChoices{replace: map[string]bool{s.ID: true}}); err != nil {
+	if _, err := a.commitSettingsBackup(t.Context(), fullBackup(next, incoming), backupChoices{scope: config.BackupAll, replace: map[string]bool{s.ID: true}}); err != nil {
 		t.Fatal(err)
 	}
-	if a.cfg.OCR.Engine == s.ID || a.cfg.OCR.Services[0] != edit.Service || k.values[key] != "new-key" {
+	if a.cfg.OCR.Engine != s.ID || a.cfg.OCR.Services[0] != edit.Service || k.values[key] != "new-key" {
 		t.Fatal("approved backup did not restore endpoint with key")
+	}
+	if repaired, ok := a.cfg.OCR.Find(alias.ID); !ok || repaired != alias || k.values[keys.ForOCR(alias)[0]] != "repaired" {
+		t.Fatal("merge removed a repaired local account")
+	}
+}
+
+func TestRestoreSelectedOCR(t *testing.T) {
+	// Restoring always reset the engine, even with complete credentials.
+	a, k := ocrApp(t)
+	s := config.NewOCRService(config.OCRBaidu)
+	names := keys.ForOCR(s)
+	local := a.cfg.OCR.Engine
+	cfg := config.Default()
+	cfg.OCR = config.OCRSettings{Engine: s.ID, Services: []config.OCRService{s}}
+	data := fullBackup(cfg, map[string]string{names[0]: "secret", names[1]: "account"})
+	choice := config.BackupSelection{Sections: config.BackupOCR}
+	restore := func(data config.BackupData, want string) {
+		t.Helper()
+		if _, err := a.restoreSettingsBackup(t.Context(), data, choice); err != nil {
+			t.Fatal(err)
+		}
+		saved, err := config.Load(a.cfgPath)
+		if err != nil || saved.OCR.Engine != want || a.settings().OCR.Engine != want {
+			t.Fatalf("engine on disk %q, in memory %q, want %q: %v", saved.OCR.Engine, a.settings().OCR.Engine, want, err)
+		}
+	}
+	k.values[names[0]] = "incomplete"
+	restore(data, local)
+	delete(k.values, names[0])
+	choice.Credentials = config.BackupOCR
+	restore(data, s.ID)
+	choice.Credentials = 0
+	restore(fullBackup(config.Default(), nil), local)
+	file, err := a.previousBackup(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	undo, err := file.Decode("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	choice.ReplaceServices = true
+	restore(undo, s.ID)
+	if len(k.writes) != 2 {
+		t.Fatal("undo rewrote matching local credentials")
 	}
 }
 

@@ -125,14 +125,23 @@ func (s ConfigSvc) SaveService(name string, changes settings.ServiceChanges) (se
 		}
 	}
 	allowed := keys.ForServices(name)
+	var added, removed bool
 	for key := range changes.Credentials {
 		if !slices.Contains(allowed, key) {
 			return settings.ServiceSaveResult{}, errors.New("该服务不支持此凭证")
 		}
-		if changes.Credentials[key] == "" && item.Enabled &&
-			translate.RequiresCredential(next, name, key) {
-			item.Enabled = false
+		if translate.RequiresCredential(next, name, key) {
+			if changes.Credentials[key] == "" {
+				item.Enabled = false
+				removed = true
+			} else {
+				added = true
+			}
 		}
+	}
+
+	if added || removed {
+		item.HasAccount = added
 	}
 
 	disabled := before.Enabled && !item.Enabled

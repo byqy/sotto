@@ -27,6 +27,10 @@ const openAICompatiblePrefix = "openai-"
 type ServiceSettings []Service
 
 type Service struct {
+	// Keep configured accounts distinguishable from unused built-in templates
+	// when a settings-only backup moves to a machine without the key.
+	HasAccount     bool           `json:"hasAccount,omitzero"`
+	RestoredFrom   string         `json:"restoredFrom,omitempty"`
 	ID             string         `json:"id"`
 	Provider       string         `json:"provider"`
 	Enabled        bool           `json:"enabled"`
@@ -456,6 +460,10 @@ func defaultService(id string) Service {
 	return item
 }
 
+// An untouched built-in account is present in settings.json even before
+// the user adds it. It should not become a missing-key repair task.
+func (s Service) Unconfigured() bool { return s == defaultService(s.ID) }
+
 // Default returns the settings a fresh install starts with.
 func Default() Settings {
 	services := make(ServiceSettings, 0, len(builtinServiceOrder))
@@ -666,6 +674,23 @@ func (s Service) OpenAIEndpoint() (*url.URL, error) {
 		return nil, usermessage.New("服务地址格式有误，请检查服务设置")
 	}
 	return u, nil
+}
+
+// OpenAIChatEndpoint is also used to check key ownership during restore.
+func (s Service) OpenAIChatEndpoint() (*url.URL, error) {
+	endpoint, err := s.OpenAIEndpoint()
+	if err != nil {
+		return nil, err
+	}
+	// Keep custom proxy paths verbatim, including escaped and repeated slashes.
+	const completionsPath = "/chat/completions"
+	escapedPath, trailingSlash := strings.CutSuffix(endpoint.EscapedPath(), "/")
+	if trailingSlash {
+		endpoint.Path = strings.TrimSuffix(endpoint.Path, "/")
+	}
+	endpoint.Path += completionsPath
+	endpoint.RawPath = escapedPath + completionsPath
+	return endpoint, nil
 }
 
 func NewOpenAICompatibleService(id string) Service {

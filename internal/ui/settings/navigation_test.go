@@ -185,12 +185,17 @@ func TestSubmittedDraftFailureAfterNavigation(t *testing.T) {
 			started, release := make(chan struct{}), make(chan struct{})
 			unblock := sync.OnceFunc(func() { close(release) })
 			fail := func() error { close(started); <-release; return errors.New("write failed") }
-			opened := false
+			file := testBackupFile(t, config.BackupAll, "")
+			var restored config.BackupScope
 			v := NewView(tab, config.Default(), Actions{
 				Credentials:            func(string) (CredentialStatus, error) { return CredentialStatus{}, nil },
 				SaveService:            func(string, ServiceChanges) (ServiceSaveResult, error) { return ServiceSaveResult{}, fail() },
 				SaveGlobalInstructions: func(string) error { return fail() },
-				OpenBackup:             func(context.Context) (*config.BackupFile, error) { opened = true; return nil, nil },
+				OpenBackup:             func(context.Context) (*config.BackupFile, error) { return file, nil },
+				RestoreBackup: func(_ context.Context, _ config.BackupData, selection config.BackupSelection) (string, error) {
+					restored = selection.Sections
+					return "已恢复设置", nil
+				},
 			})
 			defer v.Dispose()
 			defer unblock()
@@ -212,8 +217,24 @@ func TestSubmittedDraftFailureAfterNavigation(t *testing.T) {
 			v.openBackup()
 			unblock()
 			drainSettingsTasks(v)
-			if opened {
-				t.Fatal("restore would overwrite a failed draft")
+			tt.Frame()
+			if bounds, ok := tt.Find("恢复设置"); ok {
+				tt.ClickAt(bounds.X+bounds.W/2, bounds.Y+bounds.H/2)
+			}
+			drainSettingsTasks(v)
+			if restored != 0 {
+				t.Fatal("restore overwrote a failed draft")
+			}
+			settingsClick(t, tt, "恢复"+page)
+			settingsClick(t, tt, "恢复设置")
+			drainSettingsTasks(v)
+			tt.Frame()
+			expected := config.BackupAll &^ config.BackupServices
+			if tab == TabBehavior {
+				expected = config.BackupAll &^ config.BackupBehavior
+			}
+			if restored != expected {
+				t.Fatalf("unrelated restore = %v, want %v", restored, expected)
 			}
 			settingsClick(t, tt, page)
 			if input, ok := tt.AccessByRole(ui.RoleTextField, field); !ok || input.Value != "draft" {

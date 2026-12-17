@@ -4,19 +4,25 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
+	"strings"
 
 	"github.com/egoist/mygo/ui"
 
 	"sotto/internal/config"
-	"sotto/internal/ui/shared"
+	"sotto/internal/keys"
 	"sotto/internal/usermessage"
 )
 
 type backupForm struct {
-	file        *config.BackupFile
-	includeKeys bool
-	password    string
-	repeat      string
+	file      *config.BackupFile
+	data      config.BackupData
+	available config.BackupSelection
+	selection config.BackupSelection
+	savedOnly bool
+	undo      bool
+	password  string
+	repeat    string
 }
 
 func (v *View) cancelBackupLocked() {
@@ -63,7 +69,10 @@ func (v *View) renderBackupSettings(c *ui.Context, p settingsPalette) {
 					v.mu.Lock()
 					defer v.mu.Unlock()
 					if !v.disposed && v.backupCancel == nil {
-						v.backupForm = &backupForm{}
+						v.backupForm = &backupForm{
+							available: config.BackupSelection{Sections: config.BackupAll, Credentials: config.BackupKeyGroups},
+							selection: config.BackupSelection{Sections: config.BackupAll},
+						}
 					}
 				})
 				p.button(c.Key("restore"), "从备份恢复", false, v.openBackup)
@@ -71,125 +80,13 @@ func (v *View) renderBackupSettings(c *ui.Context, p settingsPalette) {
 		})
 		if previous != "" {
 			renderSettingRow(c, p, "恢复前的自动备份", previous, false, func() {
-				p.button(c.Key("previous"), "恢复此备份", false, func() { v.openBackupWith(v.actions.PreviousBackup) })
+				p.button(c.Key("previous"), "恢复此备份", false, func() { v.openBackupWith(v.actions.PreviousBackup, true) })
 			})
 		}
 	})
 }
 
-func (v *View) renderBackupForm(c *ui.Context, p settingsPalette) {
-	v.mu.Lock()
-	form := v.backupForm
-	v.mu.Unlock()
-	if form == nil {
-		return
-	}
-	open := true
-	title, label := "备份设置", "保存备份"
-	disabled := form.includeKeys && (!config.ValidBackupPassword(form.password) || form.password != form.repeat)
-	if form.file != nil {
-		title, label = "解锁备份", "继续"
-		disabled = form.password == ""
-	}
-	shared.ConfirmDialog(c.Key(title), &open, shared.ConfirmDialogOptions{
-		Title: title, CancelLabel: "取消", ConfirmLabel: label, Disabled: disabled,
-		Colors: shared.ConfirmDialogColors{Dark: p.dark, Panel: p.panel, Border: p.border, Text: p.fg, Muted: p.muted},
-		Content: func() {
-			ui.Column(c).FillWidth().Gap(8).Children(func() {
-				if form.file == nil {
-					ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
-						ui.Text(c, "包含服务凭证").Grow(1).FontSize(13).TextColor(p.fg)
-						ui.Switch(c.Key("credentials"), &form.includeKeys).Label("切换是否包含服务凭证")
-					})
-				}
-				if form.file != nil || form.includeKeys {
-					settingsTextInput(c.Key("password"), &form.password).Label("备份密码").Placeholder("备份密码").Password().FillWidth()
-				}
-				if form.file == nil && form.includeKeys {
-					settingsTextInput(c.Key("repeat"), &form.repeat).Label("确认密码").Placeholder("确认密码").Password().FillWidth()
-					ui.Text(c, fmt.Sprintf("密码至少 %d 个字符，忘记密码后无法找回", config.BackupPasswordMin)).FillWidth().FontSize(12).TextColor(p.muted)
-				}
-			})
-		},
-		OnCancel: func() {
-			v.mu.Lock()
-			defer v.mu.Unlock()
-			if v.backupForm == form {
-				v.backupForm = nil
-			}
-		},
-		OnConfirm: func() {
-			v.mu.Lock()
-			defer v.mu.Unlock()
-			if v.backupForm != form {
-				return
-			}
-			password := form.password
-			form.password, form.repeat = "", ""
-			v.backupForm = nil
-			if form.file != nil {
-				v.runBackupLocked(func(ctx context.Context) (*backupForm, string, error) {
-					return v.restoreBackup(ctx, form.file, password)
-				}, "无法恢复设置", true)
-				return
-			}
-			if !form.includeKeys {
-				password = ""
-			}
-			v.runBackupLocked(func(ctx context.Context) (*backupForm, string, error) {
-				saved, err := v.actions.ExportBackup(ctx, password)
-				if saved {
-					return nil, "备份已保存", err
-				}
-				return nil, "", err
-			}, "无法保存备份", false)
-		},
-	})
-}
-
-func (v *View) openBackup() {
-	v.openBackupWith(v.actions.OpenBackup)
-}
-
-func (v *View) openBackupWith(open func(context.Context) (*config.BackupFile, error)) {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	v.runBackupLocked(func(ctx context.Context) (*backupForm, string, error) {
-		// Run after queued writes so successful saves don't block restore and failed drafts survive.
-		v.mu.Lock()
-		global, services := v.unsavedPagesLocked()
-		editingOCR := v.ocrEditor != nil && v.ocrEditor.edit.Service.ID != ""
-		v.mu.Unlock()
-		switch {
-		case editingOCR:
-			return nil, "", usermessage.New("请先保存或放弃「文字识别」中的修改")
-		case global && services:
-			return nil, "", usermessage.New("请先保存或放弃「翻译行为」和「翻译服务」中的修改")
-		case global:
-			return nil, "", usermessage.New("请先保存或放弃「翻译行为」中的全局指令修改")
-		case services:
-			return nil, "", usermessage.New("请先保存或放弃「翻译服务」中的修改")
-		}
-		file, err := open(ctx)
-		if file == nil || err != nil || ctx.Err() != nil {
-			return nil, "", err
-		}
-		if file.Encrypted() {
-			return &backupForm{file: file}, "", nil
-		}
-		return v.restoreBackup(ctx, file, "")
-	}, "无法恢复设置", true)
-}
-
-func (v *View) restoreBackup(ctx context.Context, file *config.BackupFile, password string) (*backupForm, string, error) {
-	msg, err := v.actions.RestoreBackup(ctx, file, password)
-	if errors.Is(err, config.ErrBackupUnlock) {
-		return &backupForm{file: file}, "", err
-	}
-	return nil, msg, err
-}
-
-func (v *View) runBackupLocked(job func(context.Context) (*backupForm, string, error), errorSummary string, restoring bool) {
+func (v *View) runBackupLocked(job func(context.Context) (*backupForm, string, error), errorSummary string, restoring config.BackupScope) {
 	if v.disposed || v.backupCancel != nil {
 		return
 	}
@@ -208,13 +105,14 @@ func (v *View) runBackupLocked(job func(context.Context) (*backupForm, string, e
 		}
 		v.backupCancel = nil
 		v.backupForm = form
-		refresh := restoring && err == nil && message != ""
-		if refresh {
+		refresh := restoring != 0 && err == nil && message != ""
+		if refresh && restoring.Has(config.BackupHotkeys) {
+			clear(v.hotkeyConflicts)
+		}
+		if refresh && restoring.Has(config.BackupServices) {
 			v.credentialsLoaded = false
 			v.credentials = CredentialStatus{}
-			v.globalInstructionsDraft = nil
 			clear(v.credentialErrors)
-			clear(v.hotkeyConflicts)
 			v.resetServiceProbesLocked()
 			v.resetUsageLocked()
 		}
@@ -229,4 +127,292 @@ func (v *View) runBackupLocked(job func(context.Context) (*backupForm, string, e
 		}
 		v.invalidate()
 	})
+}
+
+var backupGroups = []struct {
+	scope      config.BackupScope
+	name, help string
+}{
+	{config.BackupGeneral, "通用", "主题、托盘操作、自动检查更新"},
+	{config.BackupBehavior, "翻译行为", "目标语言、全局指令、字号、气泡与划词"},
+	{config.BackupServices, "翻译服务", "服务配置、提示词、顺序与执行方式"},
+	{config.BackupOCR, "文字识别", "本机引擎与在线识别服务"},
+	{config.BackupHotkeys, "快捷键", "翻译面板、划词、截图等快捷键"},
+	{config.BackupText, "文本处理", "翻译前处理、命名与复制格式"},
+}
+
+func (v *View) openBackup() { v.openBackupWith(v.actions.OpenBackup, false) }
+
+func (v *View) openBackupWith(open func(context.Context) (*config.BackupFile, error), undo bool) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.runBackupLocked(func(ctx context.Context) (*backupForm, string, error) {
+		file, err := open(ctx)
+		if err != nil || file == nil || ctx.Err() != nil {
+			return nil, "", err
+		}
+		f := &backupForm{file: file, undo: undo}
+		if file.Encrypted() {
+			return f, "", nil
+		}
+		return f.unlock("")
+	}, "无法读取备份", 0)
+}
+
+func (f *backupForm) unlock(password string) (*backupForm, string, error) {
+	data, err := f.file.Decode(password)
+	if errors.Is(err, config.ErrBackupUnlock) {
+		return f, "", err
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	f.data = data
+	f.available.Sections = data.Sections
+	f.available.Credentials = keys.BackupKeysFor(data.Settings, data.Sections).Present(data.Credentials)
+	f.selection = f.available
+	f.selection.Sections = data.Sections.DefaultRestore(f.file.Platform, runtime.GOOS)
+	f.selection.ReplaceServices = f.undo
+	return f, "", nil
+}
+
+func (v *View) backupDraftsLocked(scope config.BackupScope) string {
+	global, services := v.unsavedPagesLocked()
+	var dirty []string
+	if global && scope.Has(config.BackupBehavior) {
+		dirty = append(dirty, "翻译行为")
+	}
+	if services && scope.Has(config.BackupServices) {
+		dirty = append(dirty, "翻译服务")
+	}
+	if v.ocrEditor != nil && v.ocrEditor.edit.Service.ID != "" && scope.Has(config.BackupOCR) {
+		dirty = append(dirty, "文字识别")
+	}
+	return strings.Join(dirty, "、")
+}
+
+func (v *View) renderBackupForm(c *ui.Context, p settingsPalette) {
+	v.mu.Lock()
+	f := v.backupForm
+	v.mu.Unlock()
+	if f == nil {
+		return
+	}
+	restore := f.file != nil
+	unlock := restore && f.data.Sections == 0
+	title, action := "备份设置", "保存备份"
+	if unlock {
+		title, action = "解锁备份", "继续"
+	} else if restore {
+		title, action = "从备份恢复", "恢复设置"
+	}
+	closeForm := func() {
+		v.mu.Lock()
+		defer v.mu.Unlock()
+		if v.backupForm == f {
+			v.backupForm = nil
+		}
+	}
+	renderServiceDialog(c.Key(title), p, title, false, closeForm, func(_, maxH float32) {
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
+			ui.Text(c, title).Grow(1).FontSize(16).FontWeight(600).TextColor(p.fg)
+			if !unlock {
+				label, next := "全选", f.available.Sections
+				if f.selection.Sections == next {
+					label, next = "取消全选", 0
+				}
+				p.button(c.Key("all"), label, false, func() { f.selectSections(next) })
+			}
+		})
+		disabled := false
+		ui.Scroll(c.Key("backup-scroll")).FillWidth().MaxHeight(maxH - 132).Children(func() {
+			ui.Column(c).FillWidth().Gap(9).Children(func() {
+				if !unlock {
+					disabled = !v.renderBackupOptions(c, p, f)
+				}
+				if unlock || (!restore && f.selection.Credentials != 0) {
+					disabled = !f.renderPassword(c, p, unlock) || disabled
+				}
+			})
+		})
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+			ui.Spacer(c)
+			p.button(c.Key("cancel"), "取消", false, closeForm)
+			p.saveButton(c.Key("confirm"), action, false, disabled, func() { v.submitBackup(f, unlock) })
+		})
+	})
+}
+
+func (f *backupForm) renderPassword(c *ui.Context, p settingsPalette, unlock bool) bool {
+	settingsTextInput(c.Key("password"), &f.password).Label("备份密码").Placeholder("备份密码").Password().FillWidth()
+	if unlock {
+		return f.password != ""
+	}
+	settingsTextInput(c.Key("repeat"), &f.repeat).Label("确认密码").Placeholder("确认密码").Password().FillWidth()
+	help := fmt.Sprintf("密码至少 %d 个字符，忘记密码后无法找回", config.BackupPasswordMin)
+	if f.repeat != "" && f.password != f.repeat {
+		help = "两次输入的密码不一致"
+	}
+	settingsDescription(c, help, p.muted)
+	return config.ValidBackupPassword(f.password) && f.password == f.repeat
+}
+
+func (v *View) renderBackupOptions(c *ui.Context, p settingsPalette, f *backupForm) bool {
+	if f.file != nil {
+		platform := "Windows"
+		if f.file.Platform == "darwin" {
+			platform = "macOS"
+		}
+		source := []string{platform}
+		if f.file.AppVersion != "" {
+			source = append(source, "Sotto "+f.file.AppVersion)
+		}
+		if !f.file.CreatedAt.IsZero() {
+			source = append(source, f.file.CreatedAt.Local().Format("2006-01-02 15:04"))
+		}
+		settingsDescription(c, strings.Join(source, " · "), p.muted)
+	}
+	f.renderSections(c, p)
+	v.mu.Lock()
+	dirty := v.backupDraftsLocked(f.selection.Sections)
+	v.mu.Unlock()
+	if dirty == "" {
+		return f.selection.Valid()
+	}
+	if f.file != nil {
+		settingsDescription(c, "请先保存或放弃「"+dirty+"」的修改，或取消勾选对应功能", p.warning)
+		return false
+	}
+	ui.Checkbox(c.Key("saved-only"), &f.savedOnly, "仅备份已保存的设置，忽略「"+dirty+"」的草稿")
+	return f.selection.Valid() && f.savedOnly
+}
+
+func (f *backupForm) selectSections(scope config.BackupScope) {
+	if !f.undo && (f.selection.Sections ^ scope).Has(config.BackupKeyGroups) {
+		f.selection.ReplaceServices = false
+	}
+	f.selection.Sections = scope
+	f.selection.Credentials &= scope
+	f.clearUnusedPassword()
+}
+
+func (f *backupForm) clearUnusedPassword() {
+	if f.selection.Credentials == 0 {
+		f.password, f.repeat = "", ""
+	}
+}
+
+func (f *backupForm) renderSections(c *ui.Context, p settingsPalette) {
+	restore := f.file != nil
+	sel := &f.selection
+	verb := "备份"
+	if restore {
+		verb = "恢复"
+	}
+	ui.Column(c.Key("groups")).FillWidth().Radius(9).Background(p.card).Border(1, p.border).Padding(6, 12).Children(func() {
+		for _, g := range backupGroups {
+			if !f.available.Sections.Has(g.scope) {
+				continue
+			}
+			on := sel.Sections.Has(g.scope)
+			ui.Row(c.Key(g.name)).FillWidth().AlignItems(ui.Center).Gap(8).Padding(5, 0).Children(func() {
+				if ui.Checkbox(c.Key("group"), &on, g.name).Label(verb + g.name).Changed() {
+					f.selectSections(sel.Sections ^ g.scope)
+				}
+				help := g.help
+				if restore && g.scope.Has(config.BackupKeyGroups) && !f.available.Credentials.Has(g.scope) {
+					help = "不含服务凭证"
+				}
+				if restore && g.scope == config.BackupOCR && !f.data.HasOCRServices() {
+					help = "仅本机识别引擎"
+				}
+				if restore && g.scope == config.BackupHotkeys && f.file.Platform != runtime.GOOS {
+					help = "跨系统恢复，建议保留本机快捷键"
+				}
+				settingsDescription(c, help, p.muted).Grow(1).MinWidth(0).TextAlign(ui.End)
+			})
+			if on && f.available.Credentials.Has(g.scope) {
+				include := sel.Credentials.Has(g.scope)
+				label := "同时备份" + g.name + "凭证"
+				if restore {
+					label = "使用备份中的" + g.name + "凭证"
+				}
+				ui.Row(c.Key(g.name+"凭证")).FillWidth().Padding(0, 0, 5, 23).Children(func() {
+					if ui.Checkbox(c, &include, label).Changed() {
+						sel.Credentials ^= g.scope
+						f.clearUnusedPassword()
+					}
+				})
+			}
+		}
+	})
+	if !restore {
+		settingsDescription(c, "备份不含翻译历史和本地词典，开机自启和历史记录设置由各设备单独管理。", p.muted)
+		if sel.Credentials == 0 && sel.Sections.Has(config.BackupBehavior|config.BackupKeyGroups) {
+			settingsDescription(c, "文件未加密，分享前请检查服务地址和提示词等私密内容。", p.muted)
+		}
+		return
+	}
+	if sel.Sections.Has(config.BackupServices) || (sel.Sections.Has(config.BackupOCR) && f.data.HasOCRServices()) {
+		ui.Checkbox(c.Key("replace"), &sel.ReplaceServices, "替换所选服务列表，移除本机独有的服务")
+		help := "默认保留本机独有的服务，缺少凭证的服务需重新配置。"
+		if sel.ReplaceServices {
+			help = "缺少凭证的服务需重新配置。"
+		}
+		settingsDescription(c, help, p.muted)
+		if sel.Sections.Has(config.BackupOCR) && f.data.HasOCREngine() {
+			ocr := f.data.Settings.OCR
+			if service, ok := ocr.Find(ocr.Engine); ok {
+				target := service.DisplayName()
+				if service.Provider == config.OCROpenAI {
+					target, _ = ocrServiceHint(service)
+				}
+				settingsDescription(c, "凭证齐全时将恢复使用「"+target+"」，后续框选的图片会发送给该服务。", p.warning)
+			}
+		}
+	}
+	settingsDescription(c, "未选功能保持不变，恢复前会自动备份即将修改的设置，不含服务凭证。", p.muted)
+}
+
+func (v *View) submitBackup(f *backupForm, unlock bool) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.backupForm != f {
+		return
+	}
+	password := f.password
+	f.password, f.repeat = "", ""
+	v.backupForm = nil
+	if unlock {
+		v.runBackupLocked(func(context.Context) (*backupForm, string, error) { return f.unlock(password) }, "无法解锁备份", 0)
+		return
+	}
+	selection := f.selection
+	restore := f.file != nil
+	scope := config.BackupScope(0)
+	failure := "无法保存备份"
+	if restore {
+		scope = selection.Sections
+		failure = "无法恢复设置"
+	}
+	v.runBackupLocked(func(ctx context.Context) (*backupForm, string, error) {
+		// Recheck after queued writes; a failed save may have left a draft.
+		v.mu.Lock()
+		dirty := v.backupDraftsLocked(selection.Sections)
+		v.mu.Unlock()
+		if dirty != "" && (restore || !f.savedOnly) {
+			return f, "", usermessage.New("请先处理「" + dirty + "」的未保存修改")
+		}
+		var msg string
+		var err error
+		if restore {
+			msg, err = v.actions.RestoreBackup(ctx, f.data, selection)
+		} else {
+			msg, err = v.actions.ExportBackup(ctx, selection, password)
+		}
+		if err != nil {
+			return f, "", err
+		}
+		return nil, msg, nil
+	}, failure, scope)
 }

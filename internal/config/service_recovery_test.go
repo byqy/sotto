@@ -97,7 +97,7 @@ func TestIncompleteServicesStayEditable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := decodeBackupSettings(data); err == nil {
+	if _, err := decodeBackupSettings(1, data); err == nil {
 		t.Fatal("imported incomplete OCR service")
 	}
 	cfg.OCR.Services[0].Model = "vision"
@@ -106,7 +106,7 @@ func TestIncompleteServicesStayEditable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if restored, err := decodeBackupSettings(data); err != nil || restored.OCR.Engine != cfg.OCR.Engine {
+	if restored, err := decodeBackupSettings(1, data); err != nil || restored.OCR.Engine != cfg.OCR.Engine {
 		t.Fatalf("repaired settings: %v", err)
 	}
 }

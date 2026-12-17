@@ -25,6 +25,7 @@ type OCRSettings struct {
 // OCR services have their own identities and credentials, even when a
 // translation service uses the same cloud provider.
 type OCRService struct {
+	RestoredFrom      string            `json:"restoredFrom,omitempty"`
 	ID                string            `json:"id"`
 	Provider          string            `json:"provider"`
 	Name              string            `json:"name,omitempty"`

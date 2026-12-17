@@ -152,10 +152,36 @@ func ForOCR(s config.OCRService) []string {
 	return names
 }
 
-func BackupNames(cfg config.Settings) []string {
-	names := NamesFor(cfg.Services.OpenAICompatibleIDs()...)
-	for _, s := range cfg.OCR.Services {
-		names = append(names, ForOCR(s)...)
+// BackupKeys maps keyring names to their owning feature. Export, preview,
+// and restore must agree on which credentials belong to each selection.
+type BackupKeys map[string]config.BackupScope
+
+func BackupKeysFor(cfg config.Settings, scope config.BackupScope) BackupKeys {
+	groups := make(BackupKeys)
+	if scope.Has(config.BackupServices) {
+		for _, s := range cfg.Services {
+			for _, name := range ForServices(s.ID) {
+				groups[name] = config.BackupServices
+			}
+		}
 	}
-	return names
+	if scope.Has(config.BackupOCR) {
+		for _, s := range cfg.OCR.Services {
+			for _, name := range ForOCR(s) {
+				groups[name] = config.BackupOCR
+			}
+		}
+	}
+	return groups
+}
+
+// A selected feature can have no saved credentials on this device.
+func (groups BackupKeys) Present(values map[string]string) config.BackupScope {
+	var present config.BackupScope
+	for name, value := range values {
+		if value != "" {
+			present |= groups[name]
+		}
+	}
+	return present
 }

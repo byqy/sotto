@@ -59,10 +59,10 @@ type Actions struct {
 	MDictBooks             func() []mdict.Book
 	ImportMDict            func(context.Context, string) error
 	RemoveMDict            func(string) error
-	ExportBackup           func(context.Context, string) (bool, error)
+	ExportBackup           func(context.Context, config.BackupSelection, string) (string, error)
 	PreviousBackup         func(context.Context) (*config.BackupFile, error)
 	OpenBackup             func(context.Context) (*config.BackupFile, error)
-	RestoreBackup          func(context.Context, *config.BackupFile, string) (string, error)
+	RestoreBackup          func(context.Context, config.BackupData, config.BackupSelection) (string, error)
 }
 
 // ServiceChanges contains only edited fields. Nil options are unchanged,
@@ -751,6 +751,9 @@ func (v *View) needsServiceSetupLocked(name string) bool {
 		return v.magpie.gateway.Port == 0 && !services.IsEnabled(name) &&
 			services.MagpieOptions() == (config.MagpieOptions{}) && services.PromptFor(name) == (config.PromptSettings{})
 	}
+	if item := services.Find(name); item != nil && item.HasAccount {
+		return false
+	}
 	if config.IsOpenAICompatibleID(name) {
 		configured := services.HasCustomOpenAIOptions() || services.PromptFor("openai") != (config.PromptSettings{}) || services.IsEnabled("openai")
 		if name != "openai" || configured {
@@ -858,7 +861,8 @@ func (v *View) canDeleteServiceLocked(name string) bool {
 		return true
 	}
 	fields := credentialFieldsFor(name)
-	return len(fields) > 0 && (slices.Contains(v.credentials.Configured, name) || v.hasStoredCredentialLocked(fields))
+	item := v.settings.Services.Find(name)
+	return len(fields) > 0 && ((item != nil && item.HasAccount) || slices.Contains(v.credentials.Configured, name) || v.hasStoredCredentialLocked(fields))
 }
 
 func (v *View) hasStoredCredentialLocked(fields []serviceCredentialField) bool {

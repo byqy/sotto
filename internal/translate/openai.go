@@ -52,7 +52,7 @@ func (o OpenAI) translate(ctx context.Context, req Request, k KeyStore, cfg conf
 		return Result{}, ErrNotConfigured
 	}
 	label := cfg.Services.OpenAIName(serviceID)
-	endpoint, err := opts.OpenAIEndpoint()
+	endpoint, err := opts.OpenAIChatEndpoint()
 	if err != nil {
 		return Result{}, usermessage.Explain(err, usermessage.Format(label, err))
 	}
@@ -64,14 +64,6 @@ func (o OpenAI) translate(ctx context.Context, req Request, k KeyStore, cfg conf
 	if err != nil {
 		return Result{}, err
 	}
-	// Keep custom proxy paths verbatim, including escaped and repeated slashes.
-	const completionsPath = "/chat/completions"
-	escapedPath, trailingSlash := strings.CutSuffix(endpoint.EscapedPath(), "/")
-	if trailingSlash {
-		endpoint.Path = strings.TrimSuffix(endpoint.Path, "/")
-	}
-	endpoint.Path += completionsPath
-	endpoint.RawPath = escapedPath + completionsPath
 	model := opts.Model
 	if model == "" {
 		model = config.DefaultOpenAIModel

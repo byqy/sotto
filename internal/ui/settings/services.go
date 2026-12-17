@@ -21,7 +21,7 @@ func (v *View) renderServices(c *ui.Context, p settingsPalette) {
 	loading := !loaded && readingCredentials && credErr == ""
 	cfg := v.settings
 
-	var enabledNames, configuredDisabled, keylessDisabled []string
+	var enabledNames, configuredDisabled, keylessDisabled, pending []string
 	for _, svc := range cfg.Services.IDs() {
 		if !cfg.Services.KnowsService(svc) {
 			continue
@@ -38,7 +38,9 @@ func (v *View) renderServices(c *ui.Context, p settingsPalette) {
 		if (!loaded && !keyless && !slices.Contains(v.credentials.Configured, svc)) || v.needsServiceSetupLocked(svc) {
 			continue
 		}
-		if keyless && svc != "magpie" {
+		if !keyless && !v.hasServiceCredentialsLocked(svc) && loaded {
+			pending = append(pending, svc)
+		} else if keyless && svc != "magpie" {
 			keylessDisabled = append(keylessDisabled, svc)
 		} else {
 			configuredDisabled = append(configuredDisabled, svc)
@@ -55,13 +57,15 @@ func (v *View) renderServices(c *ui.Context, p settingsPalette) {
 
 	var loadUsage, refreshMDict bool
 	selected := v.selectedService
-	inLeftList := slices.Contains(enabledNames, selected) || slices.Contains(disabledNames, selected)
+	inLeftList := slices.Contains(pending, selected) || slices.Contains(enabledNames, selected) || slices.Contains(disabledNames, selected)
 	waitingForCredentials := !loaded && (loading || len(credentialFieldsFor(selected)) != 0)
 	keepSelection := waitingForCredentials && cfg.Services.KnowsService(selected)
 	if !inLeftList && !keepSelection {
 		switch {
 		case len(enabledNames) > 0:
 			selected = enabledNames[0]
+		case len(pending) > 0:
+			selected = pending[0]
 		case len(disabledNames) > 0:
 			selected = disabledNames[0]
 		default:
@@ -100,13 +104,13 @@ func (v *View) renderServices(c *ui.Context, p settingsPalette) {
 			}
 		})
 		ui.Row(c.Key("service-columns")).Grow(1).FillWidth().Gap(14).Children(func() {
-			v.renderServicesMasterColumn(c, p, cfg, displayEnabled, disabledNames, loaded, selected, canDelete)
+			v.renderServicesMasterColumn(c, p, cfg, displayEnabled, pending, disabledNames, loaded, selected, canDelete)
 			v.renderServicesDetailColumn(c, p, cfg, selected, loading)
 		})
 	})
 }
 
-func (v *View) renderServicesMasterColumn(c *ui.Context, p settingsPalette, cfg config.Settings, displayEnabled, disabledNames []string, loaded bool, selected string, canDelete bool) {
+func (v *View) renderServicesMasterColumn(c *ui.Context, p settingsPalette, cfg config.Settings, displayEnabled, pending, disabledNames []string, loaded bool, selected string, canDelete bool) {
 	selectedTitle := ""
 	if selected != "" {
 		selectedTitle = shared.ServiceDisplayName(cfg.Services, selected)
@@ -125,15 +129,20 @@ func (v *View) renderServicesMasterColumn(c *ui.Context, p settingsPalette, cfg 
 			ui.Scroll(c.Key("service-list-scroll")).Grow(1).FillWidth().Children(func() {
 				ui.Column(c).FillWidth().Padding(8).Gap(settingsSectionGap).Children(func() {
 					v.renderLeftEnabledGroup(c, p, cfg, displayEnabled, loaded, selected)
-					if len(disabledNames) > 0 {
+					group := func(label string, names []string) {
+						if len(names) == 0 {
+							return
+						}
 						ui.Box(c).FillWidth().Height(1).Background(p.divider)
-						v.renderLeftGroupHeader(c, p, "可启用", len(disabledNames), "")
-						ui.Column(c.Key("configurable-list")).FillWidth().Gap(2).Children(func() {
-							for _, svc := range disabledNames {
+						v.renderLeftGroupHeader(c, p, label, len(names), "")
+						ui.Column(c.Key(label)).FillWidth().Gap(2).Children(func() {
+							for _, svc := range names {
 								v.renderLeftServiceRow(c.Key("svc:"+svc), p, cfg, svc, false, 0, nil, selected == svc)
 							}
 						})
 					}
+					group("待配置", pending)
+					group("可启用", disabledNames)
 				})
 			})
 		})
