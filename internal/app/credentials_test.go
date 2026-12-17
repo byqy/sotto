@@ -123,17 +123,22 @@ type serviceTestKeyring struct {
 
 type testCredentialSnapshot struct {
 	values map[string]string
-	err    error
+	failed string
 }
 
 func (s testCredentialSnapshot) Get(name string) string { return s.values[name] }
-func (s testCredentialSnapshot) Err(...string) error    { return s.err }
+func (s testCredentialSnapshot) Err(names ...string) error {
+	if s.failed != "" && (len(names) == 0 || slices.Contains(names, s.failed)) {
+		return keys.ErrUnavailable
+	}
+	return nil
+}
 
 func (k *serviceTestKeyring) Snapshot(names []string) keys.Snapshot {
 	out := testCredentialSnapshot{values: make(map[string]string, len(names))}
 	for _, name := range names {
 		if name == k.failRead {
-			out.err = keys.ErrUnavailable
+			out.failed = name
 			continue
 		}
 		out.values[name] = k.values[name]

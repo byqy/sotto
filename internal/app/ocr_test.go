@@ -186,3 +186,24 @@ func TestOCRChangeEndpoint(t *testing.T) {
 		t.Fatal("local gateway inherited remote activation or credentials")
 	}
 }
+
+func TestOCRCredentialIssues(t *testing.T) {
+	// Missing credentials after restore and transient keyring errors are distinct.
+	a, store := ocrApp(t)
+	cloud := config.NewOCRService(config.OCRBaidu)
+	local := config.NewOCRService(config.OCROpenAI)
+	local.BaseURL, local.Model = "http://localhost:8787/v1", "vision"
+	other := config.NewOCRService(config.OCRTencent)
+	a.cfg.OCR.Services = []config.OCRService{cloud, local, other}
+	names := keys.ForOCR(cloud)
+	store.values[names[0]] = "secret"
+	store.failRead = keys.ForOCR(other)[0]
+	issues := a.ocrCredentialIssues()
+	if len(issues) != 2 || !strings.Contains(issues[cloud.ID], "待配置") || !strings.Contains(issues[other.ID], "无法读取") {
+		t.Fatalf("unexpected credential status: %v", issues)
+	}
+	store.values[names[1]] = "account"
+	if a.ocrCredentialIssues()[cloud.ID] != "" {
+		t.Fatal("complete service still pending")
+	}
+}

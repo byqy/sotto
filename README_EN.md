@@ -103,13 +103,11 @@ If the buttons overlap, turn off Sotto’s selection button in **Settings → Tr
 
 ## Back up and restore settings
 
-Go to **Settings → General → Settings Backup** and choose **Back Up Settings**. General, translation behavior, translation services, OCR, shortcuts, and text processing are all selected by default. Select what to save. When you open the `.sotto-backup` file with **Restore from Backup**, you can choose a subset again.
+Go to **Settings → General → Settings Backup** to choose which features to back up or restore from a `.sotto-backup` file.
 
-- **Credentials** are excluded by default. Select translation and OCR credentials separately and set one password to encrypt the entire file. Check service addresses and prompts before sharing a plain backup.
-- **Restoring services** keeps local-only services unless you choose to replace the list. Resolve credential conflicts per service. Sotto never sends a local key to a different imported address. Add missing translation keys under **翻译服务 → 待配置**. Restoring OCR settings automatically selects the backed-up online engine when its required credentials are available. Otherwise, Sotto keeps the service settings and uses local OCR.
-- **Shortcuts** are unchecked by default when moving between Windows and macOS. Translation history, local dictionaries, startup preferences, and history settings stay on the device.
-- **Restore This Backup** reverts only the individual preferences and shortcuts changed by the last restore. The translation service list rolls back as a whole. The OCR engine and its service list roll back together. Sotto keeps one automatic backup. It excludes credentials and cannot recover overwritten keys.
-- Plain and encrypted backups from earlier versions are supported. Opening a new backup requires a version that supports selective backups.
+- **Backups** exclude service credentials by default. To transfer credentials, select them and set a password. Translation history and local dictionaries stay on the device.
+- **Restore** keeps local-only services by default and leaves shortcuts unchecked when switching between Windows and macOS.
+- **Restore This Backup** lets you undo the last settings restore. The automatic backup excludes credentials and cannot recover overwritten keys.
 
 ## Download & Installation
 

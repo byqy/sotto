@@ -6,6 +6,7 @@ import (
 	jsonv2 "encoding/json/v2"
 	"fmt"
 	"reflect"
+	"strings"
 
 	"sotto/internal/usermessage"
 )
@@ -118,8 +119,23 @@ type BackupData struct {
 	Settings    Settings
 	Sections    BackupScope
 	Credentials map[string]string
+	RecoveryID  [32]byte `json:"-"`
 	// Manual exports include every field in each selected group.
-	present map[jsontext.Pointer]bool
+	present            map[jsontext.Pointer]bool
+	serviceErr, ocrErr error
+	engineRef          string
+}
+
+// Keep service errors scoped to their page so unrelated preferences can
+// still be recovered. Envelope, JSON structure and version checks are global.
+func (b BackupData) Validate(scope BackupScope) error {
+	if scope.Has(BackupServices) && b.serviceErr != nil {
+		return b.serviceErr
+	}
+	if scope.Has(BackupOCR) {
+		return b.ocrErr
+	}
+	return nil
 }
 
 func (b BackupData) includes(path jsontext.Pointer) bool {
@@ -145,8 +161,8 @@ func (b BackupData) Apply(local Settings, scope BackupScope) Settings {
 	return local
 }
 
-// Undo should not replay an entire page over later edits. The OCR engine
-// references a service by ID, so keep its list and selection together.
+// A list replacement must restore the engine it referenced. Switching only
+// the engine must leave later additions to the list intact.
 func (scope BackupScope) Undo(before, after Settings) BackupData {
 	undo := BackupData{Settings: before, present: make(map[jsontext.Pointer]bool)}
 	for path, f := range backupFields {
@@ -155,20 +171,25 @@ func (scope BackupScope) Undo(before, after Settings) BackupData {
 			undo.present[path] = true
 		}
 	}
-	if undo.Sections.Has(BackupOCR) {
-		undo.present["/ocr/engine"], undo.present["/ocr/services"] = true, true
+	if undo.present["/ocr/services"] {
+		undo.present["/ocr/engine"] = true
 	}
 	return undo
 }
 
 func decodeSections(version int, raw []byte) (BackupData, error) {
-	cfg, err := decodeBackupSettings(version, raw)
+	cfg, err := readBackupDocument(version, raw)
 	if err != nil {
 		return BackupData{}, err
 	}
 	// Normalization fills missing preferences. Read the original field names
 	// without materializing service lists or prompt text a second time.
-	data := BackupData{Settings: cfg, present: make(map[jsontext.Pointer]bool)}
+	data := BackupData{Settings: Normalize(cfg), present: make(map[jsontext.Pointer]bool)}
+	if data.Settings.History.RetentionDays != cfg.History.RetentionDays {
+		return BackupData{}, usermessage.New("历史保留期限无效")
+	}
+	data.serviceErr = validateBackupServices(cfg.Services, data.Settings.Services)
+	data.ocrErr = validateBackupOCR(cfg.OCR)
 	d := jsontext.NewDecoder(bytes.NewReader(raw))
 	for d.PeekKind() != 0 {
 		token, err := d.ReadToken()
@@ -192,6 +213,21 @@ func decodeSections(version int, raw []byte) (BackupData, error) {
 	}
 	if data.Sections == 0 {
 		return BackupData{}, usermessage.New("备份中没有可恢复的设置")
+	}
+	// Normalization falls back to a local engine when there is no list.
+	// Only an undo on this device can resolve the original online ID.
+	if data.HasOCREngine() && !data.HasOCRServices() && strings.HasPrefix(cfg.OCR.Engine, "ocr-") {
+		data.engineRef = cfg.OCR.Engine
+	}
+	usable := data.Sections
+	if data.serviceErr != nil {
+		usable &^= BackupServices
+	}
+	if data.ocrErr != nil {
+		usable &^= BackupOCR
+	}
+	if usable == 0 {
+		return BackupData{}, data.Validate(data.Sections)
 	}
 	return data, nil
 }

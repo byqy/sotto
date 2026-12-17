@@ -203,7 +203,7 @@ func TestBackupScopeSelection(t *testing.T) {
 	}
 	backupPreview(t, tt, "backup-import")
 	// Replacement consent must not survive a change to the service selection.
-	click("替换所选服务列表，移除本机独有的服务")
+	click("替换翻译服务列表")
 	click("恢复翻译服务")
 	click("恢复设置")
 	if restored != (config.BackupSelection{Sections: config.BackupText}) {
@@ -214,6 +214,8 @@ func TestBackupScopeSelection(t *testing.T) {
 func TestBackupCredentialSelection(t *testing.T) {
 	// Unlocking should not force both sets of credentials onto this machine.
 	cfg := config.Default()
+	relay := cfg.Services.Find("openai")
+	relay.Enabled, relay.BaseURL = true, "https://relay.example/v1"
 	cfg.OCR.Services = []config.OCRService{config.NewOCRService(config.OCRBaidu)}
 	cfg.OCR.Engine = cfg.OCR.Services[0].ID
 	path := filepath.Join(t.TempDir(), "encrypted.sotto-backup")
@@ -241,12 +243,38 @@ func TestBackupCredentialSelection(t *testing.T) {
 	drainSettingsTasks(v)
 	tt.Frame()
 	backupPreview(t, tt, "backup-ocr")
+	const destination = "恢复后，自动翻译可能将原文发送至 relay.example"
+	if _, ok := tt.Find(destination); !ok {
+		t.Fatal("missing automatic translation destination")
+	}
+	settingsClick(t, tt, "恢复翻译服务")
+	if _, ok := tt.Find(destination); ok {
+		t.Fatal("deselected translation destination remained in the preview")
+	}
+	settingsClick(t, tt, "替换文字识别服务列表")
+	settingsClick(t, tt, "恢复翻译服务")
+	settingsClick(t, tt, "使用备份中的翻译服务凭证")
 	settingsClick(t, tt, "使用备份中的文字识别凭证")
-	settingsClick(t, tt, "替换所选服务列表，移除本机独有的服务")
+	settingsClick(t, tt, "替换翻译服务和文字识别服务列表")
+	backupPreview(t, tt, "backup-replace")
 	settingsClick(t, tt, "恢复设置")
 	drainSettingsTasks(v)
 	if restored.Sections != config.BackupKeyGroups || restored.Credentials != config.BackupServices || !restored.ReplaceServices {
 		t.Fatalf("unexpected selection %+v", restored)
+	}
+}
+
+func TestBackupTranslationHosts(t *testing.T) {
+	// Service URLs may embed secrets. Only show distinct automatic destinations.
+	cfg := config.Default()
+	cfg.Services.Find("openai").Enabled = true
+	for _, address := range []string{"https://name:secret@Relay.example/secret?key=secret", "https://relay.example/v2", "https://second.example:8080", "https://manual.example", "https://off.example"} {
+		s := config.NewOpenAICompatibleService(config.NewOpenAICompatibleID())
+		s.BaseURL, s.Enabled, s.Manual = address, address != "https://off.example", address == "https://manual.example"
+		cfg.Services = append(cfg.Services, s)
+	}
+	if hosts := backupTranslationHosts(cfg.Services); hosts != "relay.example、second.example:8080" {
+		t.Fatalf("incorrect preview destinations: %q", hosts)
 	}
 }
 
@@ -284,5 +312,44 @@ func TestRestorePendingAccount(t *testing.T) {
 	tt.Frame()
 	if _, ok := tt.Find("启用DeepL"); !ok || saved != "sample" {
 		t.Fatal("account could not be repaired in place")
+	}
+}
+
+func TestBackupRestoreUnaffectedPage(t *testing.T) {
+	// A broken gateway must not prevent recovery of unrelated preferences.
+	path := filepath.Join(t.TempDir(), "partial.sotto-backup")
+	raw := `{"format":"sotto-settings","version":2,"platform":"windows","settings":{"schemaVersion":2,"appearance":{"theme":"dark"},"services":[{"id":"openai-work","provider":"openai-compatible","options":{"baseURL":"invalid"}}]}}`
+	if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var restored config.BackupScope
+	v := NewView(TabGeneral, config.Default(), Actions{
+		OpenBackup: func(context.Context) (*config.BackupFile, error) { return config.OpenBackup(path) },
+		RestoreBackup: func(_ context.Context, data config.BackupData, sel config.BackupSelection) (string, error) {
+			restored = sel.Sections
+			if data.Apply(config.Default(), restored).Appearance.Theme != config.ThemeDark {
+				t.Error("lost valid preference")
+			}
+			return "已恢复设置", nil
+		},
+	})
+	defer v.Dispose()
+	tt := ui.NewTester(v.Render, 860, 660)
+	v.openBackup()
+	drainSettingsTasks(v)
+	tt.Frame()
+	backupPreview(t, tt, "backup-invalid")
+	if bounds, ok := tt.Find("恢复设置"); ok {
+		tt.ClickAt(bounds.X+bounds.W/2, bounds.Y+bounds.H/2)
+	}
+	drainSettingsTasks(v)
+	if restored != 0 {
+		t.Fatal("invalid service reached restore")
+	}
+	settingsClick(t, tt, "恢复翻译服务")
+	settingsClick(t, tt, "恢复设置")
+	drainSettingsTasks(v)
+	if restored != config.BackupGeneral {
+		t.Fatalf("unexpected restore scope %v", restored)
 	}
 }

@@ -436,3 +436,85 @@ func TestRepairIncompleteOCR(t *testing.T) {
 		t.Fatalf("repair lost service: %+v", saved.Service)
 	}
 }
+
+func TestPendingOCRRepair(t *testing.T) {
+	// Restored engines without credentials looked selectable until a failed save.
+	cfg := config.Default()
+	cloud := config.NewOCRService(config.OCRBaidu)
+	cfg.OCR.Services = []config.OCRService{cloud}
+	local := cfg.OCR.Engine
+	ready := false
+	v := NewView(TabGeneral, cfg, Actions{
+		GetSettings: func() config.Settings { return cfg },
+		OCRCredentialIssues: func() map[string]string {
+			if ready {
+				return map[string]string{}
+			}
+			return map[string]string{cloud.ID: "待配置，缺少服务凭证"}
+		},
+		SaveOCR: func(edit OCREdit) error {
+			ready = edit.Service.ID == cloud.ID && edit.Secret == "sample"
+			if !ready {
+				return errors.New("missing credentials")
+			}
+			return nil
+		},
+		SaveSettings: func(next config.Settings) error { cfg = next; return nil },
+	})
+	defer v.Dispose()
+	v.SetActiveTab(TabOCR)
+	drainSettingsTasks(v)
+	tt := ui.NewTester(v.Render, 880, 640)
+	backupPreview(t, tt, "ocr-pending")
+	if _, ok := tt.Find("使用 百度 OCR"); ok {
+		t.Fatal("pending engine was selectable")
+	}
+	settingsClick(t, tt, "编辑 百度 OCR")
+	settingsClick(t, tt, "编辑Secret Key")
+	tt.Type("sample")
+	settingsClick(t, tt, "保存配置")
+	drainSettingsTasks(v)
+	tt.Frame()
+	if !ready || cfg.OCR.Engine != local {
+		t.Fatal("repair failed or selected the engine without consent")
+	}
+	settingsClick(t, tt, "使用 百度 OCR")
+	drainSettingsTasks(v)
+	if cfg.OCR.Engine != cloud.ID {
+		t.Fatal("repaired engine could not be selected")
+	}
+}
+
+func TestOCRRefreshPreservesSelection(t *testing.T) {
+	// A pending keyring read used to hide previously usable radios on every visit.
+	cfg := config.Default()
+	service := config.NewOCRService(config.OCRBaidu)
+	cfg.OCR = config.OCRSettings{Engine: service.ID, Services: []config.OCRService{service}}
+	started, release := make(chan struct{}), make(chan struct{})
+	first := true
+	v := NewView(TabOCR, cfg, Actions{OCRCredentialIssues: func() map[string]string {
+		if first {
+			first = false
+			return map[string]string{}
+		}
+		close(started)
+		<-release
+		return map[string]string{service.ID: "待配置，缺少服务凭证"}
+	}})
+	defer v.Dispose()
+	drainSettingsTasks(v)
+	tt := ui.NewTester(v.Render, 880, 640)
+	v.SetActiveTab(TabGeneral)
+	tt.Frame()
+	v.SetActiveTab(TabOCR)
+	<-started
+	tt.Frame()
+	radio, ok := tt.AccessByRole(ui.RoleRadio, "使用 百度 OCR")
+	visible := ok && radio.Checked
+	close(release)
+	drainSettingsTasks(v)
+	tt.Frame()
+	if _, stillAvailable := tt.Find("使用 百度 OCR"); !visible || stillAvailable {
+		t.Fatal("refresh either hid a cached selection or ignored the updated credential status")
+	}
+}

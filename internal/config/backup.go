@@ -51,7 +51,7 @@ func (b BackupData) newBackup(appVersion string) (BackupFile, error) {
 		return BackupFile{}, fmt.Errorf("encode backup settings: %w", err)
 	}
 	// Both automatic and manual recovery points must pass the import checks.
-	if _, err := decodeSections(backupVersion, data); err != nil {
+	if _, err := decodeBackupSettings(backupVersion, data); err != nil {
 		return BackupFile{}, fmt.Errorf("validate exported settings: %w", err)
 	}
 	return BackupFile{AppVersion: appVersion, CreatedAt: time.Now().UTC(), Format: backupFormat, Version: backupVersion, Platform: runtime.GOOS, Settings: data}, nil
@@ -76,16 +76,17 @@ func ValidBackupPassword(password string) bool {
 
 // StagePreviousSettings keeps the prior recovery point intact until restore commits.
 // If promotion fails the staged file is itself a usable, settings-only backup.
-func (b BackupData) StagePreviousSettings(dir, appVersion string) (string, error) {
+func (b BackupData) StagePreviousSettings(dir, appVersion string) (string, [32]byte, error) {
 	file, err := b.newBackup(appVersion)
 	if err != nil {
-		return "", err
+		return "", [32]byte{}, err
 	}
 	data, err := file.marshal()
 	if err != nil {
-		return "", err
+		return "", [32]byte{}, err
 	}
-	return stageFile(dir, "settings-before-restore-*."+BackupExtension, data)
+	path, err := stageFile(dir, "settings-before-restore-*."+BackupExtension, data)
+	return path, sha256.Sum256(data), err
 }
 
 func SaveBackup(path string, cfg Settings, scope BackupScope, credentials map[string]string, password, appVersion string) error {
@@ -135,6 +136,16 @@ func (file *BackupFile) marshal() ([]byte, error) {
 }
 
 func OpenBackup(path string) (*BackupFile, error) {
+	return openBackup(path, nil)
+}
+
+// Only the local undo workflow may resolve an engine reference against the
+// current list or ask the keyring to verify a removed account's binding.
+func OpenPreviousBackup(path string, local OCRSettings) (*BackupFile, error) {
+	return openBackup(path, &local)
+}
+
+func openBackup(path string, local *OCRSettings) (*BackupFile, error) {
 	info, err := os.Stat(path)
 	if err != nil {
 		return nil, fmt.Errorf("stat backup file: %w", err)
@@ -173,6 +184,17 @@ func OpenBackup(path string) (*BackupFile, error) {
 		if err != nil {
 			return nil, fmt.Errorf("decode backup settings: %w", err)
 		}
+		if local != nil {
+			cfg.RecoveryID = sha256.Sum256(data)
+			if cfg.engineRef != "" {
+				cfg.Settings.OCR.Engine = cfg.engineRef
+				if s, ok := local.Find(cfg.engineRef); ok {
+					cfg.Settings.OCR.Services = []OCRService{s}
+				} else {
+					cfg.ocrErr = usermessage.New("原文字识别服务已移除")
+				}
+			}
+		}
 		file.plain = &cfg
 	}
 	return &file, nil
@@ -208,7 +230,16 @@ func (f *BackupFile) Decode(password string) (BackupData, error) {
 	return cfg, nil
 }
 
+// Exports and whole-file restores require all included services to be valid.
 func decodeBackupSettings(version int, data []byte) (Settings, error) {
+	b, err := decodeSections(version, data)
+	if err != nil {
+		return Settings{}, err
+	}
+	return b.Settings, b.Validate(b.Sections)
+}
+
+func readBackupDocument(version int, data []byte) (Settings, error) {
 	// A v1 backup always contained services. A v2 backup may omit them.
 	cfg := Default()
 	cfg.SchemaVersion = 0
@@ -229,43 +260,43 @@ func decodeBackupSettings(version int, data []byte) (Settings, error) {
 	if len(cfg.OCR.Services) == 0 {
 		cfg.OCR.Services = nil
 	}
-	return validateBackupSettings(cfg)
+	return cfg, nil
 }
 
-func validateBackupSettings(cfg Settings) (Settings, error) {
-	if err := cfg.validateStored(); err != nil {
-		return Settings{}, err
+// Check the original addresses before normalization can fill in defaults.
+// Prompt support, on the other hand, depends on the effective model.
+func validateBackupServices(raw, normalized ServiceSettings) error {
+	if err := (Settings{Services: raw}).validateStored(); err != nil {
+		return err
 	}
-	// Check editable destinations before normalization can fill in the
-	// official endpoint. An imported key must stay paired with its service.
-	for _, service := range cfg.Services {
-		if service.Provider != compatibleProvider {
-			continue
-		}
-		if strings.TrimSpace(service.BaseURL) == "" {
-			return Settings{}, usermessage.New("缺少服务地址")
-		}
-		if _, err := service.OpenAIEndpoint(); err != nil {
-			return Settings{}, err
-		}
-	}
-	for _, service := range cfg.OCR.Services {
-		if err := service.validateOptions(); err != nil {
-			return Settings{}, err
+	for _, s := range raw {
+		if s.Provider == compatibleProvider {
+			if strings.TrimSpace(s.BaseURL) == "" {
+				return usermessage.New("缺少服务地址")
+			}
+			if _, err := s.OpenAIEndpoint(); err != nil {
+				return err
+			}
 		}
 	}
-	// Prompt support depends on the effective translation model.
-	days := cfg.History.RetentionDays
-	cfg = Normalize(cfg)
-	if days != cfg.History.RetentionDays {
-		return Settings{}, usermessage.New("历史保留期限无效")
-	}
-	for _, service := range cfg.Services {
-		if err := service.ValidatePrompt(); err != nil {
-			return Settings{}, err
+	for _, s := range normalized {
+		if err := s.ValidatePrompt(); err != nil {
+			return err
 		}
 	}
-	return cfg, nil
+	return nil
+}
+
+func validateBackupOCR(ocr OCRSettings) error {
+	if err := (Settings{OCR: ocr}).validateStored(); err != nil {
+		return err
+	}
+	for _, s := range ocr.Services {
+		if err := s.validateOptions(); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func backupCipher(password string, salt []byte) (cipher.AEAD, error) {

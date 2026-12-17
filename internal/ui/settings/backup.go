@@ -15,14 +15,15 @@ import (
 )
 
 type backupForm struct {
-	file      *config.BackupFile
-	data      config.BackupData
-	available config.BackupSelection
-	selection config.BackupSelection
-	savedOnly bool
-	undo      bool
-	password  string
-	repeat    string
+	file             *config.BackupFile
+	data             config.BackupData
+	translationHosts string
+	available        config.BackupSelection
+	selection        config.BackupSelection
+	savedOnly        bool
+	undo             bool
+	password         string
+	repeat           string
 }
 
 func (v *View) cancelBackupLocked() {
@@ -109,6 +110,9 @@ func (v *View) runBackupLocked(job func(context.Context) (*backupForm, string, e
 		if refresh && restoring.Has(config.BackupHotkeys) {
 			clear(v.hotkeyConflicts)
 		}
+		if refresh && restoring.Has(config.BackupOCR) {
+			v.ocrIssues = nil
+		}
 		if refresh && restoring.Has(config.BackupServices) {
 			v.credentialsLoaded = false
 			v.credentials = CredentialStatus{}
@@ -168,12 +172,37 @@ func (f *backupForm) unlock(password string) (*backupForm, string, error) {
 		return nil, "", err
 	}
 	f.data = data
+	if data.Sections.Has(config.BackupServices) {
+		f.translationHosts = backupTranslationHosts(data.Settings.Services)
+	}
 	f.available.Sections = data.Sections
 	f.available.Credentials = keys.BackupKeysFor(data.Settings, data.Sections).Present(data.Credentials)
 	f.selection = f.available
 	f.selection.Sections = data.Sections.DefaultRestore(f.file.Platform, runtime.GOOS)
 	f.selection.ReplaceServices = f.undo
 	return f, "", nil
+}
+
+// A preview can precede credential decisions. List possible automatic
+// destinations once, without exposing gateway paths or query parameters.
+func backupTranslationHosts(services config.ServiceSettings) string {
+	seen := make(map[string]bool)
+	var hosts []string
+	for _, s := range services {
+		if !s.Enabled || s.Manual || !config.IsOpenAICompatibleID(s.ID) || (s.ID == "openai" && officialOpenAIEndpoint(s.BaseURL)) {
+			continue
+		}
+		u, err := s.OpenAIEndpoint()
+		if err != nil {
+			continue
+		}
+		host := strings.ToLower(u.Host)
+		if !seen[host] {
+			hosts = append(hosts, host)
+			seen[host] = true
+		}
+	}
+	return strings.Join(hosts, "、")
 }
 
 func (v *View) backupDraftsLocked(scope config.BackupScope) string {
@@ -273,6 +302,16 @@ func (v *View) renderBackupOptions(c *ui.Context, p settingsPalette, f *backupFo
 		settingsDescription(c, strings.Join(source, " · "), p.muted)
 	}
 	f.renderSections(c, p)
+	for _, g := range backupGroups {
+		if err := f.data.Validate(g.scope); err != nil && f.selection.Sections.Has(g.scope) {
+			message := usermessage.Format(g.name, err)
+			if f.available.Sections != g.scope {
+				message += "，可取消勾选后恢复其他设置"
+			}
+			settingsDescription(c, message, p.warning)
+			return false
+		}
+	}
 	v.mu.Lock()
 	dirty := v.backupDraftsLocked(f.selection.Sections)
 	v.mu.Unlock()
@@ -324,7 +363,7 @@ func (f *backupForm) renderSections(c *ui.Context, p settingsPalette) {
 					help = "不含服务凭证"
 				}
 				if restore && g.scope == config.BackupOCR && !f.data.HasOCRServices() {
-					help = "仅本机识别引擎"
+					help = "仅恢复引擎选择"
 				}
 				if restore && g.scope == config.BackupHotkeys && f.file.Platform != runtime.GOOS {
 					help = "跨系统恢复，建议保留本机快捷键"
@@ -347,31 +386,46 @@ func (f *backupForm) renderSections(c *ui.Context, p settingsPalette) {
 		}
 	})
 	if !restore {
-		settingsDescription(c, "备份不含翻译历史和本地词典，开机自启和历史记录设置由各设备单独管理。", p.muted)
+		settingsDescription(c, "不含翻译历史、本地词典、开机自启和历史记录设置。", p.muted)
 		if sel.Credentials == 0 && sel.Sections.Has(config.BackupBehavior|config.BackupKeyGroups) {
 			settingsDescription(c, "文件未加密，分享前请检查服务地址和提示词等私密内容。", p.muted)
 		}
 		return
 	}
-	if sel.Sections.Has(config.BackupServices) || (sel.Sections.Has(config.BackupOCR) && f.data.HasOCRServices()) {
-		ui.Checkbox(c.Key("replace"), &sel.ReplaceServices, "替换所选服务列表，移除本机独有的服务")
-		help := "默认保留本机独有的服务，缺少凭证的服务需重新配置。"
-		if sel.ReplaceServices {
-			help = "缺少凭证的服务需重新配置。"
+	translation := sel.Sections.Has(config.BackupServices)
+	ocrList := sel.Sections.Has(config.BackupOCR) && f.data.HasOCRServices()
+	if translation || ocrList {
+		label := "替换翻译服务列表"
+		if translation && ocrList {
+			label = "替换翻译服务和文字识别服务列表"
+		} else if ocrList {
+			label = "替换文字识别服务列表"
 		}
-		settingsDescription(c, help, p.muted)
-		if sel.Sections.Has(config.BackupOCR) && f.data.HasOCREngine() {
-			ocr := f.data.Settings.OCR
-			if service, ok := ocr.Find(ocr.Engine); ok {
-				target := service.DisplayName()
-				if service.Provider == config.OCROpenAI {
-					target, _ = ocrServiceHint(service)
-				}
-				settingsDescription(c, "凭证齐全时将恢复使用「"+target+"」，后续框选的图片会发送给该服务。", p.warning)
+		ui.Checkbox(c.Key("replace"), &sel.ReplaceServices, label)
+		if sel.ReplaceServices {
+			help := "移除本机独有的服务配置，保留系统密钥环中的凭证。"
+			if f.undo {
+				help = "回退会移除备份后新增的服务配置，相关凭证仍保留在系统密钥环中。"
 			}
+			settingsDescription(c, help, p.warning)
+		} else {
+			settingsDescription(c, "保留本机独有的服务", p.muted)
+		}
+		if translation && f.translationHosts != "" {
+			settingsDescription(c, "恢复后，自动翻译可能将原文发送至 "+f.translationHosts, p.warning)
 		}
 	}
-	settingsDescription(c, "未选功能保持不变，恢复前会自动备份即将修改的设置，不含服务凭证。", p.muted)
+	if sel.Sections.Has(config.BackupOCR) && f.data.HasOCREngine() {
+		ocr := f.data.Settings.OCR
+		if service, ok := ocr.Find(ocr.Engine); ok {
+			target := service.DisplayName()
+			if service.Provider == config.OCROpenAI {
+				target, _ = ocrServiceHint(service)
+			}
+			settingsDescription(c, "凭证齐全时将恢复使用「"+target+"」，后续框选的图片会发送给该服务。", p.warning)
+		}
+	}
+	settingsDescription(c, "恢复前会自动备份更改的设置，不含服务凭证。", p.muted)
 }
 
 func (v *View) submitBackup(f *backupForm, unlock bool) {

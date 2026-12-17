@@ -336,7 +336,7 @@ func TestInvalidPromptOnlyBlocksAffectedServiceAndRestore(t *testing.T) {
 	if _, err := decodeBackupSettings(1, data); err == nil {
 		t.Fatal("invalid custom prompt accepted for restore")
 	}
-	if _, err := (BackupData{Settings: got, Sections: BackupAll}).StagePreviousSettings(t.TempDir(), "test"); err == nil {
+	if _, _, err := (BackupData{Settings: got, Sections: BackupAll}).StagePreviousSettings(t.TempDir(), "test"); err == nil {
 		t.Fatal("staged an unrestorable snapshot")
 	}
 	// A failed export must leave the previous recovery point usable.

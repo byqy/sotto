@@ -23,6 +23,27 @@ func (ConfigSvc) OpenOCRKeyPage(provider string) error {
 	return openCredentialPage(ocrKeyPages, provider)
 }
 
+// Read each account independently so a locked entry doesn't hide other engines.
+// Only the status, never the credential values, reaches the settings view.
+func (a *application) ocrCredentialIssues() map[string]string {
+	a.configWriteMu.Lock()
+	defer a.configWriteMu.Unlock()
+	issues := make(map[string]string)
+	for _, s := range a.settings().OCR.Services {
+		if s.LocalEndpoint() || s.Validate() != nil {
+			continue
+		}
+		names := keys.ForOCR(s)
+		stored := a.keys.Snapshot(names)
+		if stored.Err() != nil {
+			issues[s.ID] = "暂时无法读取系统凭证，请稍后重试"
+		} else if slices.ContainsFunc(names, func(k string) bool { return stored.Get(k) == "" }) {
+			issues[s.ID] = "待配置，缺少服务凭证"
+		}
+	}
+	return issues
+}
+
 func (a *application) screenshotEngine(cfg config.OCRSettings) *ocr.Screenshot {
 	service, ok := cfg.Find(cfg.Engine)
 	if !ok {

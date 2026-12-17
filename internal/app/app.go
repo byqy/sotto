@@ -880,6 +880,7 @@ func (a *application) settingsController() *settings.View {
 		SaveOpenAtLogin:        a.setOpenAtLogin,
 		Credentials:            svc.Credentials,
 		SaveService:            svc.SaveService,
+		OCRCredentialIssues:    a.ocrCredentialIssues,
 		SaveOCR:                a.saveOCR,
 		DeleteOCR:              a.deleteOCR,
 		TestOCR:                a.testOCR,
