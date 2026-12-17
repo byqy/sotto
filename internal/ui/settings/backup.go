@@ -16,6 +16,7 @@ import (
 
 type backupForm struct {
 	file             *config.BackupFile
+	undo             bool
 	data             config.BackupData
 	translationHosts string
 	available        config.BackupScope
@@ -45,7 +46,7 @@ func (v *View) RefreshPreviousBackup() {
 		file, err := read(context.Background())
 		label := ""
 		if err == nil && file != nil {
-			label = "不含服务凭证"
+			label = "本机加密 · 包含服务凭证"
 			if !file.CreatedAt.IsZero() {
 				label = file.CreatedAt.Local().Format("2006-01-02 15:04") + " · " + label
 			}
@@ -81,9 +82,9 @@ func (v *View) renderBackupSettings(c *ui.Context, p settingsPalette) {
 				p.button(c.Key("restore"), "从备份恢复", false, v.openBackup)
 			})
 		})
-		if previous != "" {
+		if previous != "" && v.actions.UndoBackup != nil {
 			renderSettingRow(c, p, "恢复前的自动备份", previous, false, func() {
-				p.button(c.Key("previous"), "恢复此备份", false, func() { v.openBackupWith(v.actions.PreviousBackup) })
+				p.button(c.Key("previous"), "撤销上次恢复", false, func() { v.openBackupWith(v.actions.PreviousBackup, true) })
 			})
 		}
 	})
@@ -108,8 +109,9 @@ func (v *View) runBackupLocked(job func(context.Context) (*backupForm, string, e
 		}
 		v.backupCancel = nil
 		v.backupForm = form
-		refresh := restoring.Sections != 0 && err == nil && message != ""
-		if refresh && restoring.Sections.Has(config.BackupPreferences) && !restoring.KeepHotkeys {
+		// A failed rollback may also change credentials and the undo snapshot.
+		refresh := restoring.Sections != 0 && (err != nil || message != "")
+		if refresh && err == nil && restoring.Sections.Has(config.BackupPreferences) && !restoring.KeepHotkeys {
 			clear(v.hotkeyConflicts)
 		}
 		if refresh && restoring.Sections.Has(config.BackupOCR) {
@@ -144,15 +146,18 @@ var backupGroups = []struct {
 	{config.BackupOCR, "文字识别", "识别引擎和在线服务配置"},
 }
 
-func (v *View) openBackup() { v.openBackupWith(v.actions.OpenBackup) }
+func (v *View) openBackup() { v.openBackupWith(v.actions.OpenBackup, false) }
 
-func (v *View) openBackupWith(open func(context.Context) (*config.BackupFile, error)) {
+func (v *View) openBackupWith(open func(context.Context) (*config.BackupFile, error), undo bool) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	v.runBackupLocked(func(ctx context.Context) (*backupForm, string, error) {
 		file, err := open(ctx)
 		if err != nil || file == nil || ctx.Err() != nil {
 			return nil, "", err
+		}
+		if undo {
+			return &backupForm{file: file, undo: true, selection: config.BackupSelection{Sections: config.BackupAll}}, "", nil
 		}
 		f := &backupForm{file: file}
 		if !file.Encrypted() {
@@ -178,11 +183,11 @@ func (f *backupForm) unlock(password string) (*backupForm, string, error) {
 	if len(data.Credentials) > 0 {
 		f.credentialGroups = keys.BackupKeysFor(data.Settings, data.Sections).Present(data.Credentials)
 	}
-	f.selection = data.DefaultRestore(f.file.Platform, runtime.GOOS, f.credentialGroups)
+	f.selection = data.DefaultRestore(f.file.Platform, runtime.GOOS)
 	return f, "", nil
 }
 
-// A preview can precede credential decisions. List possible automatic
+// The preview precedes conflict resolution. List possible automatic
 // destinations once, without exposing gateway paths or query parameters.
 func backupTranslationHosts(services config.ServiceSettings) string {
 	seen := make(map[string]bool)
@@ -227,11 +232,13 @@ func (v *View) renderBackupForm(c *ui.Context, p settingsPalette) {
 		return
 	}
 	restore := f.file != nil
-	unlock := restore && f.data.Sections == 0
+	unlock := restore && !f.undo && f.data.Sections == 0
 	showPassword := unlock || f.passwordStep
 	configurePassword := !restore && !showPassword && f.selection.Credentials
 	title, action := "备份设置", "保存备份"
-	if unlock {
+	if f.undo {
+		title, action = "撤销上次恢复", "确认撤销"
+	} else if unlock {
 		title, action = "解锁备份", "继续"
 	} else if restore {
 		title, action = "从备份恢复", "恢复设置"
@@ -252,7 +259,11 @@ func (v *View) renderBackupForm(c *ui.Context, p settingsPalette) {
 		var valid, submitted bool
 		ui.Scroll(c.Key("backup-scroll")).FillWidth().MaxHeight(maxH - 132).Children(func() {
 			ui.Column(c).FillWidth().Gap(9).Children(func() {
-				if showPassword {
+				if f.undo {
+					settingsDescription(c, "将还原 "+f.file.CreatedAt.Local().Format("2006-01-02 15:04")+" 的设置、服务列表和凭证", p.muted)
+					settingsDescription(c, "上次恢复后所做的修改也会被覆盖", p.warning)
+					valid = true
+				} else if showPassword {
 					valid, submitted = f.renderPassword(c, p, unlock)
 				} else {
 					valid = v.renderBackupOptions(c, p, f)
@@ -395,19 +406,16 @@ func (f *backupForm) renderSections(c *ui.Context, p settingsPalette) {
 			settingsDescription(c, "恢复时需要输入此密码", p.muted)
 		} else {
 			if available {
-				settingsDescription(c, "本机可复用匹配的凭证，换机时建议勾选", p.muted)
+				settingsDescription(c, "缺少必需凭证的服务不会覆盖本机已配置的服务", p.muted)
 			}
 			settingsDescription(c, "备份未加密，分享前请检查服务地址和提示词", p.muted)
 		}
 		return
 	}
-	if available {
-		backupCheckbox(c.Key("credentials"), &sel.Credentials, "恢复服务凭证")
-	}
 	if sel.Sections.Has(config.BackupServices) || (sel.Sections.Has(config.BackupOCR) && f.data.HasOCRServices()) {
-		settingsDescription(c, "所选服务列表将被替换，本机独有的服务配置会被移除", p.warning)
-		if !sel.Credentials {
-			settingsDescription(c, "仅复用匹配的本机凭证，缺少凭证的服务需重新配置", p.muted)
+		settingsDescription(c, "服务将自动合并，优先保留配置完整的服务，冲突时由你确认是否覆盖", p.muted)
+		if available {
+			settingsDescription(c, "服务配置和凭证将一起导入", p.muted)
 		}
 	}
 	if sel.Sections.Has(config.BackupServices) && f.translationHosts != "" {
@@ -423,7 +431,7 @@ func (f *backupForm) renderSections(c *ui.Context, p settingsPalette) {
 			settingsDescription(c, "凭证齐全时将恢复使用「"+target+"」，后续框选的图片会发送给该服务", p.warning)
 		}
 	}
-	settingsDescription(c, "覆盖前会自动备份当前设置，不含服务凭证", p.muted)
+	settingsDescription(c, "恢复前会在本机加密备份当前设置和服务凭证", p.muted)
 }
 
 func (v *View) submitBackup(f *backupForm, unlock bool) {
@@ -448,8 +456,11 @@ func (v *View) submitBackup(f *backupForm, unlock bool) {
 	failure := "无法保存备份"
 	if restore {
 		restoring = selection
-		restoring.KeepHotkeys = selection.KeepHotkeys || !f.data.HasHotkeys()
+		restoring.KeepHotkeys = !f.undo && (selection.KeepHotkeys || !f.data.HasHotkeys())
 		failure = "无法恢复设置"
+		if f.undo {
+			failure = "无法撤销恢复"
+		}
 	}
 	v.runBackupLocked(func(ctx context.Context) (*backupForm, string, error) {
 		// Recheck after queued writes; a failed save may have left a draft.
@@ -461,7 +472,9 @@ func (v *View) submitBackup(f *backupForm, unlock bool) {
 		}
 		var msg string
 		var err error
-		if restore {
+		if f.undo {
+			msg, err = v.actions.UndoBackup(ctx, f.file)
+		} else if restore {
 			msg, err = v.actions.RestoreBackup(ctx, f.data, selection)
 		} else {
 			msg, err = v.actions.ExportBackup(ctx, selection, password)

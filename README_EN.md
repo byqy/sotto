@@ -107,7 +107,9 @@ In **Settings → General → Settings Backup**, choose which app preferences, t
 
 Backups exclude credentials by default. If you select **Include service credentials**, set a password to encrypt the entire file and keep it safe.
 
-Before replacing the selected settings, Sotto automatically backs up your current settings without credentials. Services with missing credentials are flagged for setup.
+Restore applies the selected preferences and merges services by ID, favoring complete accounts. If services conflict, choose whether to keep local services or replace their settings and credentials together.
+
+Sotto saves an encrypted copy of your previous settings and credentials on this device. Select **Undo Last Restore** to recover them.
 
 ## Download & Installation
 

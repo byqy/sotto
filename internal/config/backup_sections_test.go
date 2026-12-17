@@ -161,7 +161,7 @@ func checkBackupPaths(t *testing.T, file *BackupFile, source Settings, scope Bac
 
 func TestBackupApplyIsolatesSelectedSettings(t *testing.T) {
 	// Retrying a restore must see the original input even after the first
-	// result was edited or assigned a new service ID.
+	// result was edited.
 	source, local := Default(), Default()
 	source.OCR.Services = []OCRService{NewOCRService(OCRBaidu)}
 	source.Translation.CopyFormats = []string{"snake"}

@@ -89,32 +89,27 @@ func TestOCRBackupEndpoint(t *testing.T) {
 	if keys.BackupKeysFor(next, config.BackupAll)[key] != config.BackupOCR {
 		t.Fatal("missing backup key")
 	}
-	if _, err := a.commitSettingsBackup(t.Context(), fullBackup(next, nil), backupChoices{scope: config.BackupAll}); err != nil {
+	if _, err := a.commitSettingsBackup(t.Context(), fullBackup(next, nil), config.BackupSelection{Sections: config.BackupAll}, nil); err != nil {
 		t.Fatal(err)
 	}
-	if a.cfg.OCR.Engine != config.Default().OCR.Engine || len(a.cfg.OCR.Services) != 1 || a.cfg.OCR.Services[0].ID == s.ID || a.cfg.OCR.Services[0].BaseURL != edit.Service.BaseURL {
-		t.Fatal("unsafe plain restore")
-	}
-	// After repair, a repeat import should select the isolated service.
-	alias := a.cfg.OCR.Services[0]
-	k.values[keys.ForOCR(alias)[0]] = "repaired"
-	if _, err := a.commitSettingsBackup(t.Context(), fullBackup(next, nil), backupChoices{scope: config.BackupOCR}); err != nil || a.cfg.OCR.Engine != alias.ID {
-		t.Fatalf("lost the repaired engine on reimport: %v", err)
+	if a.cfg.OCR.Engine != s.ID || len(a.cfg.OCR.Services) != 1 || a.cfg.OCR.Services[0] != s || k.values[key] != "local-key" {
+		t.Fatal("incomplete backup changed a complete local service")
 	}
 	incoming := map[string]string{key: "new-key"}
-	_, err := a.commitSettingsBackup(t.Context(), fullBackup(next, incoming), backupChoices{scope: config.BackupAll})
-	var conflicts backupCredentialConflicts
-	if !errors.As(err, &conflicts) || !slices.Equal(conflicts, []string{s.ID}) {
+	_, err := a.commitSettingsBackup(t.Context(), fullBackup(next, incoming), config.BackupSelection{Sections: config.BackupAll}, nil)
+	var conflicts serviceConflicts
+	if !errors.As(err, &conflicts) || !slices.Equal(conflicts.ids, []string{s.ID}) {
 		t.Fatalf("expected OCR key conflict, got %v", err)
 	}
-	if _, err := a.commitSettingsBackup(t.Context(), fullBackup(next, incoming), backupChoices{scope: config.BackupAll, replace: map[string]bool{s.ID: true}}); err != nil {
+	conflicts.replace = true
+	if _, err := a.commitSettingsBackup(t.Context(), fullBackup(next, incoming), config.BackupSelection{Sections: config.BackupAll}, &conflicts); err != nil {
 		t.Fatal(err)
 	}
 	if a.cfg.OCR.Engine != s.ID || a.cfg.OCR.Services[0] != edit.Service || k.values[key] != "new-key" {
 		t.Fatal("approved backup did not restore endpoint with key")
 	}
-	if _, ok := a.cfg.OCR.Find(alias.ID); ok || k.values[keys.ForOCR(alias)[0]] != "repaired" {
-		t.Fatal("replacement retained an extra row or deleted its credentials")
+	if len(a.cfg.OCR.Services) != 1 {
+		t.Fatal("duplicated service")
 	}
 }
 
@@ -139,23 +134,19 @@ func TestRestoreSelectedOCR(t *testing.T) {
 		}
 	}
 	k.values[names[0]] = "incomplete"
-	restore(data, local)
+	restore(fullBackup(cfg, nil), local)
 	delete(k.values, names[0])
-	choice.Credentials = true
+
 	restore(data, s.ID)
-	choice.Credentials = false
+
 	restore(fullBackup(config.Default(), nil), local)
 	file, err := a.previousBackup(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
-	undo, err := file.Decode("")
-	if err != nil {
-		t.Fatal(err)
-	}
-	restore(undo, s.ID)
-	if len(k.writes) != 2 {
-		t.Fatal("undo rewrote matching local credentials")
+	writes := len(k.writes)
+	if _, err := a.undoSettingsBackup(t.Context(), file); err != nil || a.settings().OCR.Engine != s.ID || len(k.writes) != writes {
+		t.Fatal("undo changed matching credentials or lost the original engine", err)
 	}
 }
 

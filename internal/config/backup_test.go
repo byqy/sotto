@@ -347,7 +347,7 @@ func TestInvalidPromptOnlyBlocksAffectedServiceAndRestore(t *testing.T) {
 	if _, err := decodeBackupSettings(1, data); err == nil {
 		t.Fatal("invalid custom prompt accepted for restore")
 	}
-	if _, err := StagePreviousSettings(t.TempDir(), got, "test"); err == nil {
+	if _, err := SaveUndo(filepath.Join(t.TempDir(), "snapshot"), got, nil, make([]byte, 32), "test"); err == nil {
 		t.Fatal("staged an unrestorable snapshot")
 	}
 	// A failed export must leave the previous recovery point usable.
@@ -388,5 +388,37 @@ func TestBackupSurvivesNewDefaults(t *testing.T) {
 	}
 	if svc := cfg.Services.Find("future-service"); svc == nil || svc.Enabled || cfg.OCR.Engine != Default().OCR.Engine || cfg.Appearance.BodyFontSize != DefaultBodyFontSize {
 		t.Fatal("new service or preference was not safely defaulted")
+	}
+}
+
+func TestLocalUndoAuthentication(t *testing.T) {
+	// A local snapshot may restore detached keys, so the file type, metadata
+	// and ciphertext must all be authenticated before returning any credentials.
+	path := filepath.Join(t.TempDir(), "local.undo")
+	key := make([]byte, 32)
+	if _, err := SaveUndo(path, Default(), map[string]string{"openai-work-key": "private"}, key, "test"); err != nil {
+		t.Fatal(err)
+	}
+	f, err := OpenUndo(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenBackup(path); err == nil {
+		t.Fatal("local snapshot accepted as portable backup")
+	}
+	for _, modify := range []func(*BackupFile){
+		func(f *BackupFile) { f.Format = backupFormat },
+		func(f *BackupFile) { f.AppVersion = "changed" },
+		func(f *BackupFile) { f.Ciphertext[0] ^= 1 },
+	} {
+		altered := *f
+		altered.Ciphertext = slices.Clone(f.Ciphertext)
+		modify(&altered)
+		if data, err := altered.DecodeUndo(key); err == nil || len(data.Credentials) > 0 {
+			t.Fatal("tampered snapshot exposed keys")
+		}
+	}
+	if data, err := f.DecodeUndo(key); err != nil || data.Credentials["openai-work-key"] != "private" {
+		t.Fatal("valid snapshot failed", err)
 	}
 }

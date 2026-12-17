@@ -20,7 +20,7 @@ const (
 
 type BackupSelection struct {
 	Sections    BackupScope
-	Credentials bool
+	Credentials bool // Export only. On restore, credentials belong to their service.
 	KeepHotkeys bool
 }
 
@@ -30,10 +30,9 @@ func (s BackupSelection) Valid() bool {
 
 func (s BackupScope) Has(group BackupScope) bool { return s&group != 0 }
 
-func (b BackupData) DefaultRestore(source, target string, credentialGroups BackupScope) BackupSelection {
+func (b BackupData) DefaultRestore(source, target string) BackupSelection {
 	return BackupSelection{
 		Sections:    b.Sections,
-		Credentials: b.Sections.Has(credentialGroups & BackupKeyGroups),
 		KeepHotkeys: b.HasHotkeys() && source != target,
 	}
 }
@@ -199,7 +198,8 @@ func decodeSections(version int, raw []byte) (BackupData, error) {
 	if data.Sections == 0 {
 		return BackupData{}, usermessage.New("备份中没有可恢复的设置")
 	}
-	data.Settings = Normalize(cfg)
+	data.Settings = cfg
+	data.Settings.normalizeFields()
 	if data.Settings.History.RetentionDays != cfg.History.RetentionDays {
 		return BackupData{}, usermessage.New("历史保留期限无效")
 	}

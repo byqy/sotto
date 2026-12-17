@@ -194,6 +194,8 @@ func (a *application) commitService(next config.Settings, saveOptions bool, cred
 	})
 }
 
+var errCredentialRollback = errors.New("credential rollback incomplete")
+
 // The caller holds configWriteMu and supplies the snapshot used to approve
 // the changes, so rollback uses the same credential values.
 func (a *application) writeCredentials(original keys.Snapshot, credentials map[string]string, persist func() error) error {
@@ -201,7 +203,7 @@ func (a *application) writeCredentials(original keys.Snapshot, credentials map[s
 	rollback := func(err error) error {
 		for _, key := range slices.Backward(written) {
 			if restoreErr := a.keys.Set(key, original.Get(key)); restoreErr != nil {
-				err = usermessage.Explain(errors.Join(err, fmt.Errorf("restore previous credential: %w", restoreErr)), "部分凭证未能恢复，请检查服务配置后重试")
+				err = usermessage.Explain(errors.Join(errCredentialRollback, err, fmt.Errorf("restore previous credential: %w", restoreErr)), "部分凭证未能恢复，请检查服务配置后重试")
 			}
 		}
 		return err

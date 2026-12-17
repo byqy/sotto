@@ -895,6 +895,7 @@ func (a *application) settingsController() *settings.View {
 		ExportBackup:           a.exportSettingsBackup,
 		OpenBackup:             a.openSettingsBackup,
 		PreviousBackup:         a.previousBackup,
+		UndoBackup:             a.undoSettingsBackup,
 		RestoreBackup:          a.restoreSettingsBackup,
 		Invalidate: func() {
 			a.mu.Lock()

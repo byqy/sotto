@@ -61,6 +61,7 @@ type Actions struct {
 	ImportMDict            func(context.Context, string) error
 	RemoveMDict            func(string) error
 	ExportBackup           func(context.Context, config.BackupSelection, string) (string, error)
+	UndoBackup             func(context.Context, *config.BackupFile) (string, error)
 	PreviousBackup         func(context.Context) (*config.BackupFile, error)
 	OpenBackup             func(context.Context) (*config.BackupFile, error)
 	RestoreBackup          func(context.Context, config.BackupData, config.BackupSelection) (string, error)

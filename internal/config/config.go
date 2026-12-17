@@ -30,7 +30,6 @@ type Service struct {
 	// Keep configured accounts distinguishable from unused built-in templates
 	// when a settings-only backup moves to a machine without the key.
 	HasAccount     bool           `json:"hasAccount,omitzero"`
-	RestoredFrom   string         `json:"restoredFrom,omitempty"`
 	ID             string         `json:"id"`
 	Provider       string         `json:"provider"`
 	Enabled        bool           `json:"enabled"`
@@ -581,6 +580,21 @@ func stageFile(dir, pattern string, data []byte) (string, error) {
 
 // Normalize fills defaults and appends newly available built-in services.
 func Normalize(s Settings) Settings {
+	s.normalizeFields()
+	s.addMissingBuiltins()
+	return s
+}
+
+func (s *Settings) addMissingBuiltins() {
+	for _, id := range builtinServiceOrder {
+		if s.Services.Find(id) == nil {
+			s.Services = append(s.Services, defaultService(id))
+		}
+	}
+}
+
+// Portable backups must not invent service rows while normalizing options.
+func (s *Settings) normalizeFields() {
 	s.SchemaVersion = schemaVersion
 	if item, ok := s.OCR.Find(s.OCR.Engine); !ok || item.Validate() != nil {
 		s.OCR.Engine = ocrEngineFor(runtime.GOOS, s.OCR.Engine)
@@ -605,13 +619,7 @@ func Normalize(s Settings) Settings {
 		}
 		item.Prompt.normalize()
 	}
-	for _, id := range builtinServiceOrder {
-		if s.Services.Find(id) == nil {
-			s.Services = append(s.Services, defaultService(id))
-		}
-	}
 	s.normalizePreferences()
-	return s
 }
 
 func (s *Settings) normalizePreferences() {

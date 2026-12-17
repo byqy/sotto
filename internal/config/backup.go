@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	jsonv2 "encoding/json/v2"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -74,20 +75,6 @@ func ValidBackupPassword(password string) bool {
 	return utf8.RuneCountInString(strings.TrimSpace(password)) >= BackupPasswordMin
 }
 
-// StagePreviousSettings keeps the prior recovery point intact until restore commits.
-// If promotion fails the staged file is itself a usable, settings-only backup.
-func StagePreviousSettings(dir string, previous Settings, appVersion string) (string, error) {
-	file, err := (BackupData{Settings: previous, Sections: BackupAll}).newBackup(appVersion)
-	if err != nil {
-		return "", err
-	}
-	data, err := file.marshal()
-	if err != nil {
-		return "", err
-	}
-	return stageFile(dir, "settings-before-restore-*."+BackupExtension, data)
-}
-
 func SaveBackup(path string, cfg Settings, selection BackupSelection, credentials map[string]string, password, appVersion string) error {
 	if !strings.EqualFold(filepath.Ext(path), "."+BackupExtension) {
 		return usermessage.New("请选择 .sotto-backup 文件")
@@ -103,19 +90,15 @@ func SaveBackup(path string, cfg Settings, selection BackupSelection, credential
 		if !ValidBackupPassword(password) {
 			return usermessage.New(fmt.Sprintf("备份密码至少 %d 个字符", BackupPasswordMin))
 		}
-		data, err := json.Marshal(backupPayload{Settings: file.Settings, Credentials: credentials})
-		if err != nil {
-			return fmt.Errorf("encode encrypted backup: %w", err)
-		}
-		defer clear(data)
 		file.Salt = make([]byte, 16)
 		rand.Read(file.Salt)
 		aead, err := backupCipher(password, file.Salt)
 		if err != nil {
 			return err
 		}
-		file.Settings = nil
-		file.Ciphertext = aead.Seal(nil, nil, data, file.associatedData())
+		if err := file.seal(aead, credentials); err != nil {
+			return err
+		}
 	}
 	data, err := file.marshal()
 	if err != nil {
@@ -124,6 +107,17 @@ func SaveBackup(path string, cfg Settings, selection BackupSelection, credential
 	if err := writeSettingsFile(path, data); err != nil {
 		return fmt.Errorf("save backup: %w", err)
 	}
+	return nil
+}
+
+func (file *BackupFile) seal(aead cipher.AEAD, credentials map[string]string) error {
+	data, err := json.Marshal(backupPayload{Settings: file.Settings, Credentials: credentials})
+	if err != nil {
+		return fmt.Errorf("encode encrypted backup: %w", err)
+	}
+	defer clear(data)
+	file.Settings = nil
+	file.Ciphertext = aead.Seal(nil, nil, data, file.associatedData())
 	return nil
 }
 
@@ -138,7 +132,9 @@ func (file *BackupFile) marshal() ([]byte, error) {
 	return append(data, '\n'), nil
 }
 
-func OpenBackup(path string) (*BackupFile, error) {
+func OpenBackup(path string) (*BackupFile, error) { return openBackup(path, backupFormat) }
+
+func readBackupFile(path string) ([]byte, error) {
 	info, err := os.Stat(path)
 	if err != nil {
 		return nil, fmt.Errorf("stat backup file: %w", err)
@@ -158,15 +154,23 @@ func OpenBackup(path string) (*BackupFile, error) {
 	if len(data) > maxBackupSize {
 		return nil, usermessage.New("备份文件过大")
 	}
+	return data, nil
+}
+
+func openBackup(path, format string) (*BackupFile, error) {
+	data, err := readBackupFile(path)
+	if err != nil {
+		return nil, err
+	}
 	var file BackupFile
-	if err := jsonv2.Unmarshal(data, &file); err != nil || file.Format != backupFormat {
+	if err := jsonv2.Unmarshal(data, &file); err != nil || file.Format != format {
 		return nil, usermessage.New("请选择有效的 Sotto 备份文件")
 	}
 	if (file.Version != 1 && file.Version != backupVersion) || (file.Platform != "windows" && file.Platform != "darwin") {
 		return nil, usermessage.New("当前版本不支持此备份格式")
 	}
 	if file.Encrypted() {
-		if len(file.Salt) != 16 || file.Settings != nil {
+		if file.Settings != nil || (format == backupFormat && len(file.Salt) != 16) || (format == undoFormat && len(file.Salt) != 0) {
 			return nil, usermessage.New("加密备份格式无效")
 		}
 	} else {
@@ -195,6 +199,10 @@ func (f *BackupFile) Decode(password string) (BackupData, error) {
 	if err != nil {
 		return BackupData{}, err
 	}
+	return f.decrypt(aead)
+}
+
+func (f *BackupFile) decrypt(aead cipher.AEAD) (BackupData, error) {
 	data, err := aead.Open(nil, nil, f.Ciphertext, f.associatedData())
 	if err != nil {
 		return BackupData{}, ErrBackupUnlock
@@ -218,6 +226,7 @@ func decodeBackupSettings(version int, data []byte) (Settings, error) {
 	if err != nil {
 		return Settings{}, err
 	}
+	b.Settings.addMissingBuiltins()
 	return b.Settings, b.Validate(b.Sections)
 }
 
@@ -263,9 +272,81 @@ func backupCipher(password string, salt []byte) (cipher.AEAD, error) {
 		return nil, fmt.Errorf("derive backup key: %w", err)
 	}
 	defer clear(key)
+	return backupAEAD(key)
+}
+
+func backupAEAD(key []byte) (cipher.AEAD, error) {
 	block, err := aes.NewCipher(key)
 	if err != nil {
 		return nil, fmt.Errorf("initialize backup encryption: %w", err)
 	}
 	return cipher.NewGCMWithRandomNonce(block)
+}
+
+// A local undo file can contain detached keyring entries. Keep its authenticated
+// format separate from portable files, which must never control those entries.
+const undoFormat = "sotto-local-undo"
+
+func OpenUndo(path string) (*BackupFile, error) {
+	f, err := openBackup(path, undoFormat)
+	if err != nil {
+		return nil, err
+	}
+	if !f.Encrypted() || f.Version != backupVersion || f.Platform != runtime.GOOS {
+		return nil, usermessage.New("自动备份格式无效")
+	}
+	return f, nil
+}
+
+func (f *BackupFile) DecodeUndo(key []byte) (BackupData, error) {
+	if f.Format != undoFormat {
+		return BackupData{}, usermessage.New("自动备份格式无效")
+	}
+	aead, err := backupAEAD(key)
+	if err != nil {
+		return BackupData{}, err
+	}
+	data, err := f.decrypt(aead)
+	if err != nil {
+		return BackupData{}, err
+	}
+	if data.Sections != BackupAll {
+		return BackupData{}, usermessage.New("自动备份不完整")
+	}
+	data.Settings.addMissingBuiltins()
+	return data, data.Validate(BackupAll)
+}
+
+// SaveUndo installs the encrypted snapshot before any destructive writes.
+// Call the returned function only if all changes were successfully rolled back.
+func SaveUndo(path string, previous Settings, credentials map[string]string, key []byte, version string) (func() error, error) {
+	file, err := (BackupData{Settings: previous, Sections: BackupAll}).newBackup(version)
+	if err != nil {
+		return nil, err
+	}
+	file.Format = undoFormat
+	aead, err := backupAEAD(key)
+	if err != nil {
+		return nil, err
+	}
+	if err := file.seal(aead, credentials); err != nil {
+		return nil, err
+	}
+	data, err := file.marshal()
+	if err != nil {
+		return nil, err
+	}
+	old, err := readBackupFile(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("read previous undo: %w", err)
+	}
+	if err := writeSettingsFile(path, data); err != nil {
+		return nil, fmt.Errorf("save undo: %w", err)
+	}
+	return func() error {
+		if old == nil {
+			return os.Remove(path)
+		}
+		return writeSettingsFile(path, old)
+	}, nil
 }

@@ -107,6 +107,15 @@ func TestSettingsBackupRetriesOnlyUnlockErrors(t *testing.T) {
 	attempt := 0
 	file := encryptedTestBackup(t)
 	v := NewView(TabGeneral, config.Default(), Actions{
+		PreviousBackup: func(context.Context) (*config.BackupFile, error) {
+			if attempt > 0 {
+				return file, nil
+			}
+			return nil, nil
+		},
+		UndoBackup: func(context.Context, *config.BackupFile) (string, error) {
+			return "", nil
+		},
 		OpenBackup: func(context.Context) (*config.BackupFile, error) {
 			return file, nil
 		},
@@ -114,7 +123,7 @@ func TestSettingsBackupRetriesOnlyUnlockErrors(t *testing.T) {
 			return "", nil
 		},
 		RestoreBackup: func(_ context.Context, data config.BackupData, choice config.BackupSelection) (string, error) {
-			if !choice.Credentials || data.Credentials[keys.DeeplKey] != "fixture" {
+			if !choice.Sections.Has(config.BackupServices) || data.Credentials[keys.DeeplKey] != "fixture" {
 				t.Error("manual unlock lost credentials")
 			}
 			attempt++
@@ -142,20 +151,27 @@ func TestSettingsBackupRetriesOnlyUnlockErrors(t *testing.T) {
 	if _, ok := tt.Find("备份密码"); ok || attempt != 1 {
 		t.Fatal("storage error restarted the unlock dialog")
 	}
+	// A failed credential rollback can leave the first usable undo snapshot.
+	settingsClick(t, tt, "取消")
+	settingsScrollClick(t, tt, "撤销上次恢复", width, height)
 }
 
 func TestRestorePreviousSettings(t *testing.T) {
-	// The recovery point must go through the normal restore flow without opening a picker.
+	// Undo must not open a picker, request a password or run another merge.
 	file := testBackupFile(t, config.BackupPreferences)
 	restored := false
 	v := NewView(TabGeneral, config.Default(), Actions{
 		ExportBackup: func(context.Context, config.BackupSelection, string) (string, error) {
 			return "", nil
 		},
-		OpenBackup:     func(context.Context) (*config.BackupFile, error) { t.Error("opened file picker"); return nil, nil },
+		OpenBackup: func(context.Context) (*config.BackupFile, error) { t.Error("opened file picker"); return nil, nil },
+		UndoBackup: func(_ context.Context, snapshot *config.BackupFile) (string, error) {
+			restored = snapshot == file
+			return "已撤销", nil
+		},
 		PreviousBackup: func(context.Context) (*config.BackupFile, error) { return file, nil },
 		RestoreBackup: func(_ context.Context, got config.BackupData, selection config.BackupSelection) (string, error) {
-			restored = got.Sections == config.BackupPreferences && selection.Sections == config.BackupPreferences
+			t.Error("undo ran an import")
 			return "", nil
 		},
 	})
@@ -164,16 +180,23 @@ func TestRestorePreviousSettings(t *testing.T) {
 	drainSettingsTasks(v)
 	const width, height = 820, 560
 	tt := ui.NewTester(v.Render, width, height)
-	settingsScrollClick(t, tt, "恢复此备份", width, height)
+	settingsScrollClick(t, tt, "撤销上次恢复", width, height)
 	drainSettingsTasks(v)
 	tt.Frame()
-	settingsClick(t, tt, "恢复设置")
+	backupPreview(t, tt, "previous")
+	settingsClick(t, tt, "取消")
+	if restored {
+		t.Fatal("cancelled undo changed settings")
+	}
+	settingsScrollClick(t, tt, "撤销上次恢复", width, height)
+	drainSettingsTasks(v)
+	tt.Frame()
+	settingsClick(t, tt, "确认撤销")
 	drainSettingsTasks(v)
 	tt.Frame()
 	if !restored {
 		t.Fatal("snapshot was not restored")
 	}
-	backupPreview(t, tt, "previous")
 }
 
 func backupPreview(t *testing.T, tt *ui.Tester, name string) {
@@ -253,7 +276,7 @@ func TestBackupScopeSelection(t *testing.T) {
 }
 
 func TestBackupCredentialSelection(t *testing.T) {
-	// Unlocking should not force both sets of credentials onto this machine.
+	// Credentials follow the selected service list, without a second switch.
 	cfg := config.Default()
 	relay := cfg.Services.Find("openai")
 	relay.Enabled, relay.BaseURL = true, "https://relay.example/v1"
@@ -293,12 +316,12 @@ func TestBackupCredentialSelection(t *testing.T) {
 	if _, ok := tt.Find(destination); ok {
 		t.Fatal("deselected translation destination remained in the preview")
 	}
-	settingsClick(t, tt, "恢复翻译服务")
-	settingsClick(t, tt, "恢复服务凭证")
-	backupPreview(t, tt, "backup-without-credentials")
+	if _, ok := tt.Find("恢复服务凭证"); ok {
+		t.Fatal("credentials could be detached from the service")
+	}
 	settingsClick(t, tt, "恢复设置")
 	drainSettingsTasks(v)
-	if restored.Sections != config.BackupKeyGroups || restored.Credentials {
+	if restored.Sections != config.BackupOCR {
 		t.Fatalf("unexpected selection %+v", restored)
 	}
 }
