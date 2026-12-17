@@ -271,7 +271,11 @@ func (a *application) commitSettingsBackup(ctx context.Context, data config.Back
 		var missing []string
 		cfg.OCR, missing = restoreOCR(previous.OCR, data, creds, choices.replaceServices)
 		pending = append(pending, missing...)
-		if _, online := data.Settings.OCR.Find(data.Settings.OCR.Engine); online && data.HasOCREngine() && cfg.OCR.Engine == config.Default().OCR.Engine {
+		requested := previous.OCR
+		if data.HasOCREngine() {
+			requested = data.Settings.OCR
+		}
+		if _, online := requested.Find(requested.Engine); online && cfg.OCR.Engine == config.Default().OCR.Engine {
 			notice = "，已改用本机文字识别"
 		}
 	}

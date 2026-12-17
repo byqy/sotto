@@ -116,9 +116,8 @@ func (a *application) backupCredentials(previous config.Settings, data config.Ba
 			// Replacing a credential group clears omitted fields. Only optional
 			// fields (e.g. Azure region) may be dropped from an existing account.
 			ocr, online := cfg.OCR.Find(account.id)
-			if slices.ContainsFunc(account.keys, func(name string) bool {
-				return incoming[name] == "" && (online || translate.RequiresCredential(cfg, account.id, name))
-			}) {
+			get := func(name string) string { return incoming[name] }
+			if (online && missingOCRCredentials(ocr, get)) || (!online && missingTranslationCredentials(cfg, account.id, account.keys, get)) {
 				label := shared.ServiceDisplayName(cfg.Services, account.id)
 				if online {
 					label = "文字识别 · " + ocr.DisplayName()
@@ -186,14 +185,12 @@ func restoreServices(local config.ServiceSettings, cfg config.Settings, creds re
 				s.ID = config.NewOpenAICompatibleID()
 				s.Enabled = false
 			}
+			group = keys.ForServices(s.ID)
 		}
-		for _, k := range keys.ForServices(s.ID) {
-			if creds.get(k) == "" && (config.IsOpenAICompatibleID(s.ID) || translate.RequiresCredential(cfg, s.ID, k)) {
-				s.Enabled = false
-				s.HasAccount = true
-				pending = append(pending, shared.ServiceDisplayName(config.ServiceSettings{s}, s.ID))
-				break
-			}
+		if missingTranslationCredentials(cfg, s.ID, group, creds.get) {
+			s.Enabled = false
+			s.HasAccount = true
+			pending = append(pending, shared.ServiceDisplayName(config.ServiceSettings{s}, s.ID))
 		}
 		result = append(result, s)
 	}
@@ -220,9 +217,12 @@ func restoreServices(local config.ServiceSettings, cfg config.Settings, creds re
 func restoreOCR(local config.OCRSettings, data config.BackupData, creds restoreCredentials, replace bool) (config.OCRSettings, []string) {
 	imported := data.Settings.OCR
 	result := config.OCRSettings{Engine: imported.Engine}
+	if !data.HasOCREngine() {
+		result.Engine = local.Engine
+	}
 	var pending []string
 	for _, s := range imported.Services {
-		selected := s.ID == imported.Engine
+		selected := data.HasOCREngine() && s.ID == imported.Engine
 		old, exists := local.Find(s.ID)
 		if s.Provider == config.OCROpenAI && !old.SameEndpoint(s) {
 			key := keys.ForOCR(s)[0]
@@ -236,16 +236,16 @@ func restoreOCR(local config.OCRSettings, data config.BackupData, creds restoreC
 				}
 			}
 		}
-		missing := !s.LocalEndpoint() && slices.ContainsFunc(keys.ForOCR(s), func(k string) bool { return creds.get(k) == "" })
+		missing := missingOCRCredentials(s, creds.get)
 		if missing {
 			pending = append(pending, "文字识别 · "+s.DisplayName())
 		}
 		// Follow the imported endpoint even if an unrelated local key forced a new ID.
 		if selected {
 			result.Engine = s.ID
-			if missing || s.Validate() != nil {
-				result.Engine = config.Default().OCR.Engine
-			}
+		}
+		if result.Engine == s.ID && (missing || s.Validate() != nil) {
+			result.Engine = config.Default().OCR.Engine
 		}
 		result.Services = append(result.Services, s)
 	}
@@ -266,7 +266,6 @@ func restoreOCR(local config.OCRSettings, data config.BackupData, creds restoreC
 	}
 	// A list-only backup cannot switch the current engine to another server.
 	if !data.HasOCREngine() {
-		result.Engine = local.Engine
 		if old, online := local.Find(local.Engine); online {
 			if current, ok := result.Find(old.ID); !ok || !old.SameEndpoint(current) {
 				result.Engine = config.Default().OCR.Engine
@@ -294,7 +293,18 @@ func backupReadError(cfg, local config.Settings, stored keys.Snapshot, err error
 	return usermessage.Explain(err, "无法读取系统凭证，请稍后重试")
 }
 
+func missingTranslationCredentials(cfg config.Settings, id string, names []string, get func(string) string) bool {
+	return slices.ContainsFunc(names, func(name string) bool {
+		return get(name) == "" && (config.IsOpenAICompatibleID(id) || translate.RequiresCredential(cfg, id, name))
+	})
+}
+
+func missingOCRCredentials(s config.OCRService, get func(string) string) bool {
+	return !s.LocalEndpoint() && slices.ContainsFunc(keys.ForOCR(s), func(name string) bool { return get(name) == "" })
+}
+
 func incompleteAccounts(cfg config.Settings, scope config.BackupScope, values map[string]string) int {
+	get := func(name string) string { return values[name] }
 	count := 0
 	if scope.Has(config.BackupServices) {
 		for _, s := range cfg.Services {
@@ -302,16 +312,14 @@ func incompleteAccounts(cfg config.Settings, scope config.BackupScope, values ma
 			if s.Unconfigured() && !slices.ContainsFunc(group, func(k string) bool { return values[k] != "" }) {
 				continue
 			}
-			if slices.ContainsFunc(group, func(k string) bool {
-				return values[k] == "" && translate.RequiresCredential(cfg, s.ID, k)
-			}) {
+			if missingTranslationCredentials(cfg, s.ID, group, get) {
 				count++
 			}
 		}
 	}
 	if scope.Has(config.BackupOCR) {
 		for _, s := range cfg.OCR.Services {
-			if !s.LocalEndpoint() && slices.ContainsFunc(keys.ForOCR(s), func(k string) bool { return values[k] == "" }) {
+			if missingOCRCredentials(s, get) {
 				count++
 			}
 		}

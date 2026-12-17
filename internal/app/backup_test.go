@@ -1,6 +1,7 @@
 package app
 
 import (
+	"encoding/json/v2"
 	"errors"
 	"os"
 	"path/filepath"
@@ -648,6 +649,30 @@ func TestRestoreOmittedFields(t *testing.T) {
 	got, err := config.Load(a.cfgPath)
 	if err != nil || !slices.Equal(got.OCR.Services, local.OCR.Services) || got.Translation.Input.StripMarkdown || !got.Translation.Input.FlattenNewlines || got.Translation.TargetLanguage != "ja" {
 		t.Fatalf("restore changed omitted settings: %v", err)
+	}
+	// A list-only restore used to keep an unusable engine selected.
+	service := local.OCR.Services[0]
+	raw, err := json.Marshal(service)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data = importFile(`{"schemaVersion":2,"ocr":{"services":[` + string(raw) + `]}}`)
+	for _, complete := range []bool{false, true} {
+		app, store := ocrApp(t)
+		app.cfg.OCR = config.OCRSettings{Engine: service.ID, Services: local.OCR.Services}
+		want := config.Default().OCR.Engine
+		if complete {
+			want = service.ID
+			for _, name := range keys.ForOCR(service) {
+				store.values[name] = "saved"
+			}
+		}
+		if _, err := app.restoreSettingsBackup(t.Context(), data, config.BackupSelection{Sections: config.BackupOCR}); err != nil {
+			t.Fatal(err)
+		}
+		if got := app.settings().OCR; got.Engine != want || !slices.Equal(got.Services, local.OCR.Services) {
+			t.Fatalf("complete=%v, restored %+v", complete, got)
+		}
 	}
 	data = importFile(`{"schemaVersion":2,"ocr":{"services":[]}}`)
 	if _, err := a.restoreSettingsBackup(t.Context(), data, config.BackupSelection{Sections: data.Sections, ReplaceServices: true}); err != nil {
