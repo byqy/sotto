@@ -3,7 +3,9 @@
 package selection
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"os"
 	"testing"
 	"unsafe"
@@ -150,5 +152,43 @@ func TestCopyWithMissingOwnerCannotRestoreEarlierClipboard(t *testing.T) {
 		if restore != tc.canRestore || !errors.Is(err, tc.wantErr) || errors.Is(err, ErrClipboardVerification) != (tc.wantErr != nil) {
 			t.Errorf("owner (%d, %d): restore=%t err=%v", tc.hwnd, tc.pid, restore, err)
 		}
+	}
+}
+
+func TestDeferredReadToleratesForeignClipboardOwner(t *testing.T) {
+	// The deferred fallback scopes tolerance to its own context. A foreign
+	// owner is a readable copy (skip restore), but an API failure and every
+	// other source change stay fatal, and the default path stays strict.
+	foreign := fmt.Errorf("clipboard owner: %w: %w", ErrClipboardVerification, ErrSourceChanged)
+	api := fmt.Errorf("get clipboard owner: %w: %w", ErrClipboardVerification, os.ErrClosed)
+
+	if toleratesForeignClipboardOwner(context.Background()) {
+		t.Fatal("default context must not tolerate a foreign owner")
+	}
+	ctx := withToleratedClipboardOwner(context.Background())
+	if !toleratesForeignClipboardOwner(ctx) {
+		t.Fatal("deferred context lost its tolerance marker")
+	}
+	if !tolerateClipboardOwnerError(ctx, foreign) {
+		t.Fatal("deferred read must downgrade a foreign owner")
+	}
+	if tolerateClipboardOwnerError(ctx, api) {
+		t.Fatal("deferred read must not downgrade an API failure")
+	}
+	if tolerateClipboardOwnerError(ctx, ErrSourceChanged) {
+		t.Fatal("a bare source change is not a foreign-owner classification")
+	}
+	if tolerateClipboardOwnerError(context.Background(), foreign) {
+		t.Fatal("strict path must reject a foreign owner")
+	}
+
+	// classifyClipboardOwner still reports a foreign owner as both errors, so
+	// the strict paste-back check keeps treating it as fatal.
+	_, strict := classifyClipboardOwner(7, 1, 8)
+	if !errors.Is(strict, ErrClipboardVerification) || !errors.Is(strict, ErrSourceChanged) {
+		t.Fatalf("strict classification changed: %v", strict)
+	}
+	if !tolerateClipboardOwnerError(ctx, strict) {
+		t.Fatal("the real foreign-owner error should be tolerated on the read path")
 	}
 }

@@ -366,6 +366,63 @@ func (a *application) startEntryWithSelection(action string, grab func(context.C
 	}
 }
 
+// startDeferredSelection runs a click-time guarded copy off the UI thread. The
+// button is dismissed before the read; a failed or empty fallback is discarded
+// quietly because the click found nothing worth translating. On success the
+// already-read text is fed into the normal selection entry.
+func (a *application) startDeferredSelection(pending *confirmedButtonSelection) {
+	a.startDeferredSelectionWith(pending, mygo.RunOnMain, a.startEntryWithSelection)
+}
+
+// startDeferredSelectionWith is startDeferredSelection with the UI-thread hop
+// and the entry start injectable, so the Replacement hand-off can be tested.
+func (a *application) startDeferredSelectionWith(
+	pending *confirmedButtonSelection,
+	runOnMain func(func()),
+	startEntry func(string, func(context.Context) (selection.Selection, error)),
+) {
+	b := &a.selectionButton
+	b.dismiss()
+	a.clearTrayAutoDismiss()
+	if a.isQuitting() {
+		pending.release()
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), selectionReadTimeout)
+		defer cancel()
+		cfg := a.settings()
+		if !cfg.Translation.IsMinimal() {
+			ctx = selection.WithReplacement(ctx)
+		}
+		sel, err := pending.grab(ctx)
+		if err != nil || selectionText(sel.Text) == "" {
+			sel.Replacement.Close()
+			log.Printf("selection: deferred grab discarded err=%v", err)
+			return
+		}
+		handedOff := false
+		runOnMain(func() {
+			if a.isQuitting() {
+				return
+			}
+			// The grab below takes ownership of sel.Replacement: grabSelection
+			// moves it into the result bubble's status for paste-back. Neither
+			// clear nor close it here; release it only when the hand-off fails.
+			handedOff = true
+			startEntry("selection", func(context.Context) (selection.Selection, error) {
+				return sel, nil
+			})
+		})
+		// RunOnMain can drop the invocation after the UI loop has stopped, and
+		// the closure returns early on quit. In both cases ownership never left
+		// this goroutine, so release the captured replacement target here.
+		if !handedOff {
+			sel.Replacement.Close()
+		}
+	}()
+}
+
 func (a *application) beginEntry(action string) *entryTask {
 	cfg := a.settings()
 	if cfg.Translation.Minimal.AutoHide {

@@ -14,6 +14,43 @@ func grabClipboard(ctx context.Context) (Selection, error) {
 	return grabClipboardFrom(ctx, hwnd, pid, class, false)
 }
 
+// A deferred, click-time read may see a clipboard owned by another process:
+// the user or another app copied between the passive prepare and the click.
+// The text is still safe to read (we only skip restoring a clipboard we do not
+// own). Scope the tolerance to the deferred fallback through the context so
+// the ordinary grab path and the paste-back check stay strict.
+type toleratedClipboardOwnerKey struct{}
+
+func withToleratedClipboardOwner(ctx context.Context) context.Context {
+	return context.WithValue(ctx, toleratedClipboardOwnerKey{}, true)
+}
+
+func toleratesForeignClipboardOwner(ctx context.Context) bool {
+	value, _ := ctx.Value(toleratedClipboardOwnerKey{}).(bool)
+	return value
+}
+
+// tolerateClipboardOwnerError downgrades only the "foreign owner" classification
+// of a read, never an API failure. A foreign owner is reported as both a
+// verification error and a source change; other failures lack that pair.
+func tolerateClipboardOwnerError(ctx context.Context, err error) bool {
+	if !toleratesForeignClipboardOwner(ctx) {
+		return false
+	}
+	return errors.Is(err, ErrClipboardVerification) && errors.Is(err, ErrSourceChanged)
+}
+
+// checkClipboardOwnerForRead is the read-path variant of checkClipboardOwner.
+// Under a deferred fallback it treats a foreign owner as "not owned" (readable,
+// skip restore) rather than fatal; the strict variant remains for paste-back.
+func checkClipboardOwnerForRead(ctx context.Context, pid uint32) (bool, error) {
+	owned, err := checkClipboardOwner(pid)
+	if err != nil && tolerateClipboardOwnerError(ctx, err) {
+		return false, nil
+	}
+	return owned, err
+}
+
 // A copy is a bounded transaction. Never undo a late write in the background:
 // a later deliberate copy from the same process cannot be distinguished by PID.
 func grabClipboardFrom(ctx context.Context, hwnd uintptr, pid uint32, class string, protectClipboard bool) (sel Selection, err error) {
@@ -114,7 +151,7 @@ func readWindowsCopy(ctx context.Context, pid uint32, chord copyChord, before ui
 		}
 		seq := clipboardSeq()
 		if seq != before {
-			_, err := checkClipboardOwner(pid)
+			_, err := checkClipboardOwnerForRead(ctx, pid)
 			return seq, err
 		}
 		return seq, nil
@@ -123,7 +160,7 @@ func readWindowsCopy(ctx context.Context, pid uint32, chord copyChord, before ui
 		return "", 0, false, err
 	}
 	*stage = "read_copy"
-	owned, err = checkClipboardOwner(pid)
+	owned, err = checkClipboardOwnerForRead(ctx, pid)
 	if err != nil {
 		return "", 0, false, err
 	}
@@ -137,6 +174,6 @@ func readWindowsCopy(ctx context.Context, pid uint32, chord copyChord, before ui
 	if !sourceValid() {
 		return "", 0, false, fmt.Errorf("foreground while reading: %w", ErrSourceChanged)
 	}
-	stillOwned, err := checkClipboardOwner(pid)
+	stillOwned, err := checkClipboardOwnerForRead(ctx, pid)
 	return text, seq, owned && stillOwned, err
 }

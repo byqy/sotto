@@ -204,24 +204,30 @@ func (a *application) handleSelectionPointer(watch *selectionButtonWatch, event 
 	ctx, cancel := context.WithDeadline(context.Background(), event.At.Add(selectionReadTimeout))
 	b.cancel = cancel
 	cfg := a.settings()
-	read, checkSource := selection.PreparePassive(cfg.Selection.ProtectClipboard)
+	read, checkSource := selection.PreparePassiveDeferred(cfg.Selection.ProtectClipboard)
 	if !cfg.Translation.IsMinimal() {
 		ctx = selection.WithReplacement(ctx)
 	}
 	go func() {
 		defer cancel()
-		sel, ok := readSelectionForButton(ctx, read)
+		ps, ok := readSelectionForButton(ctx, read)
 		if !ok {
 			return
 		}
 		mygo.RunOnMain(func() {
 			if b.watch == watch && !a.isQuitting() && checkSource(ctx) == nil && event.version == watch.version.Load() {
-				a.showSelectionButton(event.Point, watch.confirmedSelection(event.version, sel, checkSource))
-				sel.Replacement = nil
+				var pending *confirmedButtonSelection
+				if ps.Fallback != nil {
+					pending = watch.confirmedDeferredSelection(event.version, ps, checkSource)
+				} else {
+					pending = watch.confirmedSelection(event.version, ps.Selection, checkSource)
+				}
+				a.showSelectionButton(event.Point, pending)
+				ps.Replacement = nil
 			}
 		})
 		// RunOnMain can drop an invocation after the UI loop has stopped.
-		sel.Replacement.Close()
+		ps.Replacement.Close()
 	}()
 }
 
@@ -233,36 +239,42 @@ func (b *selectionButton) acceptPointerInput(version uint64) bool {
 	return version > b.ignoreThrough
 }
 
-func readSelectionForButton(ctx context.Context, read func(context.Context) (selection.Selection, error)) (selection.Selection, bool) {
+func readSelectionForButton(ctx context.Context, read func(context.Context) (selection.PassiveSelection, error)) (selection.PassiveSelection, bool) {
 	// A low-level mouse hook can report mouse-up before the app handles it.
 	// Read once so a missing selection can trigger at most one simulated copy.
 	select {
 	case <-ctx.Done():
-		return selection.Selection{}, false
+		return selection.PassiveSelection{}, false
 	case <-time.After(75 * time.Millisecond):
 	}
 	if ctx.Err() != nil {
-		return selection.Selection{}, false
+		return selection.PassiveSelection{}, false
 	}
-	sel, err := read(ctx)
+	ps, err := read(ctx)
 	if err != nil || ctx.Err() != nil {
-		sel.Replacement.Close()
-		return selection.Selection{}, false
+		ps.Replacement.Close()
+		return selection.PassiveSelection{}, false
 	}
-	if selectionText(sel.Text) == "" {
-		sel.Replacement.Close()
-		return selection.Selection{}, false
+	// A deferred read has no text yet: the button still appears so a click can
+	// perform the guarded copy. A native read must have usable text.
+	if ps.Fallback == nil && selectionText(ps.Text) == "" {
+		ps.Replacement.Close()
+		return selection.PassiveSelection{}, false
 	}
-	return sel, true
+	return ps, true
 }
 
 type confirmedButtonSelection struct {
 	selection selection.Selection
+	fallback  func(context.Context) (selection.Selection, error)
 	check     func(context.Context) error
 }
 
-func (watch *selectionButtonWatch) confirmedSelection(version uint64, sel selection.Selection, checkSource func(context.Context) error) *confirmedButtonSelection {
-	return &confirmedButtonSelection{selection: sel, check: func(ctx context.Context) error {
+// confirmationCheck is the click-time source validation shared by native and
+// deferred selections. It rejects a stale source or any input that
+// invalidated the selection before the click was processed.
+func (watch *selectionButtonWatch) confirmationCheck(version uint64, checkSource func(context.Context) error) func(context.Context) error {
+	return func(ctx context.Context) error {
 		if err := checkSource(ctx); err != nil {
 			return err
 		}
@@ -272,13 +284,36 @@ func (watch *selectionButtonWatch) confirmedSelection(version uint64, sel select
 			return selection.ErrSourceChanged
 		}
 		return nil
-	}}
+	}
+}
+
+func (watch *selectionButtonWatch) confirmedSelection(version uint64, sel selection.Selection, checkSource func(context.Context) error) *confirmedButtonSelection {
+	return &confirmedButtonSelection{selection: sel, check: watch.confirmationCheck(version, checkSource)}
+}
+
+// confirmedDeferredSelection keeps the click-time fallback. No key has been
+// injected yet; grab invokes the fallback only at click time.
+func (watch *selectionButtonWatch) confirmedDeferredSelection(version uint64, ps selection.PassiveSelection, checkSource func(context.Context) error) *confirmedButtonSelection {
+	return &confirmedButtonSelection{
+		selection: ps.Selection,
+		fallback:  ps.Fallback,
+		check:     watch.confirmationCheck(version, checkSource),
+	}
 }
 
 func (s *confirmedButtonSelection) grab(ctx context.Context) (selection.Selection, error) {
 	if err := s.check(ctx); err != nil {
 		s.release()
 		return selection.Selection{}, err
+	}
+	if s.fallback != nil {
+		// The guarded copy runs here, at click time, never during the read.
+		sel, err := s.fallback(ctx)
+		if err != nil {
+			s.release()
+			return selection.Selection{}, err
+		}
+		return sel, nil
 	}
 	sel := s.selection
 	s.selection.Replacement = nil
@@ -301,7 +336,11 @@ func (a *application) showSelectionButton(point mygo.Point, pending *confirmedBu
 				// Transfer ownership before the entry dismisses the button.
 				pending := b.pending
 				b.pending = nil
-				a.startEntryWithSelection("selection", pending.grab)
+				if pending.fallback != nil {
+					a.startDeferredSelection(pending)
+				} else {
+					a.startEntryWithSelection("selection", pending.grab)
+				}
 			}
 		}
 		w = mygo.NewWindow(mygo.WindowOptions{

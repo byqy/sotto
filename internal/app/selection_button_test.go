@@ -31,12 +31,12 @@ func TestSelectionButtonShowsOnlyAfterReadingText(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				attempts := 0
-				sel, show := readSelectionForButton(t.Context(), func(context.Context) (selection.Selection, error) {
+				ps, show := readSelectionForButton(t.Context(), func(context.Context) (selection.PassiveSelection, error) {
 					attempts++
-					return selection.Selection{Text: tc.text, Via: "clipboard"}, tc.err
+					return selection.PassiveSelection{Selection: selection.Selection{Text: tc.text, Via: "clipboard"}}, tc.err
 				})
-				if attempts != 1 || show != (tc.want != "") || sel.Text != tc.want {
-					t.Fatalf("reads=%d, show=%t, selection=%+v", attempts, show, sel)
+				if attempts != 1 || show != (tc.want != "") || ps.Text != tc.want {
+					t.Fatalf("reads=%d, show=%t, selection=%+v", attempts, show, ps)
 				}
 			})
 		})
@@ -51,10 +51,10 @@ func TestSelectionButtonDropsTextFromCanceledRead(t *testing.T) {
 		started := make(chan struct{})
 		done := make(chan bool, 1)
 		go func() {
-			_, show := readSelectionForButton(ctx, func(ctx context.Context) (selection.Selection, error) {
+			_, show := readSelectionForButton(ctx, func(ctx context.Context) (selection.PassiveSelection, error) {
 				close(started)
 				<-ctx.Done()
-				return selection.Selection{Text: "old selection"}, nil
+				return selection.PassiveSelection{Selection: selection.Selection{Text: "old selection"}}, nil
 			})
 			done <- show
 		}()
@@ -90,6 +90,120 @@ func TestSelectionButtonUsesTheConfirmedTextWhileItIsCurrent(t *testing.T) {
 	watch.enqueue(make(chan selectionPointerInput, 1), selection.SelectionPointer{Kind: selection.SelectionPointerSourceChanged})
 	if got, err := grab(t.Context()); !errors.Is(err, selection.ErrSourceChanged) || got.Text != "" {
 		t.Fatalf("queued source change returned %+v, err = %v", got, err)
+	}
+}
+
+func TestSelectionButtonNativeReadDoesNotDefer(t *testing.T) {
+	// Text read natively (① UIA / ② Edit) has no Fallback: the button shows
+	// immediately and the confirmed selection reuses the text without any
+	// click-time simulated copy.
+	synctest.Test(t, func(t *testing.T) {
+		ps, show := readSelectionForButton(t.Context(), func(context.Context) (selection.PassiveSelection, error) {
+			return selection.PassiveSelection{Selection: selection.Selection{Text: "native", Via: "uia"}}, nil
+		})
+		if !show || ps.Fallback != nil || ps.Text != "native" {
+			t.Fatalf("native read = %+v, show=%t", ps, show)
+		}
+		watch := &selectionButtonWatch{}
+		pending := watch.confirmedSelection(1, ps.Selection, func(context.Context) error { return nil })
+		if pending.fallback != nil {
+			t.Fatal("native selection kept a deferred fallback")
+		}
+		got, err := pending.grab(t.Context())
+		if err != nil || got.Text != "native" {
+			t.Fatalf("native grab = %+v, err=%v", got, err)
+		}
+	})
+}
+
+func TestSelectionButtonFallbackRunsOnlyOnClick(t *testing.T) {
+	// A read with no native text still shows the button, but the simulated
+	// copy (Fallback) must not run until the button is clicked.
+	synctest.Test(t, func(t *testing.T) {
+		copies := 0
+		ps, show := readSelectionForButton(t.Context(), func(context.Context) (selection.PassiveSelection, error) {
+			return selection.PassiveSelection{Fallback: func(context.Context) (selection.Selection, error) {
+				copies++
+				return selection.Selection{Text: "copied", Via: "clipboard"}, nil
+			}}, nil
+		})
+		if !show || ps.Fallback == nil || copies != 0 {
+			t.Fatalf("deferred read showed=%t fallbackNil=%t copies=%d", show, ps.Fallback == nil, copies)
+		}
+	})
+}
+
+func TestSelectionButtonDeferredGrabInjectsOnClick(t *testing.T) {
+	watch := &selectionButtonWatch{}
+	copies := 0
+	ps := selection.PassiveSelection{Fallback: func(context.Context) (selection.Selection, error) {
+		copies++
+		return selection.Selection{Text: "copied", Via: "clipboard"}, nil
+	}}
+	pending := watch.confirmedDeferredSelection(1, ps, func(context.Context) error { return nil })
+	if copies != 0 {
+		t.Fatal("click-time fallback ran before the click")
+	}
+	got, err := pending.grab(t.Context())
+	if err != nil || got.Text != "copied" || copies != 1 {
+		t.Fatalf("deferred grab = %+v, err=%v, copies=%d", got, err, copies)
+	}
+}
+
+func TestSelectionButtonDeferredGrabRespectsCancellation(t *testing.T) {
+	// A cancel or source change before the click must prevent the copy.
+	watch := &selectionButtonWatch{}
+	copies := 0
+	ps := selection.PassiveSelection{Fallback: func(context.Context) (selection.Selection, error) {
+		copies++
+		return selection.Selection{Text: "copied"}, nil
+	}}
+	pending := watch.confirmedDeferredSelection(1, ps, func(context.Context) error {
+		return selection.ErrSourceChanged
+	})
+	if got, err := pending.grab(t.Context()); !errors.Is(err, selection.ErrSourceChanged) || got.Text != "" {
+		t.Fatalf("stale source returned %+v, err=%v", got, err)
+	}
+	if copies != 0 {
+		t.Fatal("fallback injected a copy for a canceled selection")
+	}
+}
+
+func TestSelectionButtonDeferredHandsOffReplacement(t *testing.T) {
+	// A click-time copy (Excel/PDF/self-drawn apps) must keep its Replacement
+	// when it is fed into the selection entry, otherwise the result bubble
+	// loses its paste-back entry. startDeferredSelection used to clear it.
+	a := &application{}
+	replacement := &selection.Replacement{}
+	defer replacement.Close()
+	watch := &selectionButtonWatch{}
+	ps := selection.PassiveSelection{Fallback: func(context.Context) (selection.Selection, error) {
+		return selection.Selection{Text: "copied", Via: "clipboard", Replacement: replacement}, nil
+	}}
+	pending := watch.confirmedDeferredSelection(1, ps, func(context.Context) error { return nil })
+
+	entryGrab := make(chan func(context.Context) (selection.Selection, error), 1)
+	runOnMain := func(fn func()) { fn() }
+	startEntry := func(action string, grab func(context.Context) (selection.Selection, error)) {
+		if action != "selection" {
+			t.Errorf("entry action = %q, want selection", action)
+		}
+		entryGrab <- grab
+	}
+	a.startDeferredSelectionWith(pending, runOnMain, startEntry)
+
+	var grab func(context.Context) (selection.Selection, error)
+	select {
+	case grab = <-entryGrab:
+	case <-time.After(time.Second):
+		t.Fatal("deferred selection never reached the entry")
+	}
+	got, err := grab(t.Context())
+	if err != nil {
+		t.Fatalf("entry grab failed: %v", err)
+	}
+	if got.Replacement != replacement || got.Text != "copied" {
+		t.Fatalf("entry grab lost the click-time copy: %+v", got)
 	}
 }
 

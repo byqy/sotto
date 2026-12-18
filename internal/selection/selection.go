@@ -168,3 +168,20 @@ func Prepare(shortcut string, protectClipboard bool) func(context.Context) (Sele
 func PreparePassive(protectClipboard bool) (read func(context.Context) (Selection, error), check func(context.Context) error) {
 	return prepare("", passiveSelection, protectClipboard)
 }
+
+// PassiveSelection is a passive read that keeps the simulated copy deferred.
+// When Fallback is nil, Selection holds text already read without injecting a
+// key. When Fallback is set, no key has been injected yet: calling it performs
+// the guarded copy. Callers must only invoke Fallback at click time.
+type PassiveSelection struct {
+	Selection
+	Fallback func(context.Context) (Selection, error)
+}
+
+// PreparePassiveDeferred captures the source on the UI thread and returns a
+// reader that never injects a copy key. Native UIA/Edit text is returned
+// immediately; when only a simulated copy could produce text, Fallback carries
+// the guarded copy to run later, on an explicit click.
+func PreparePassiveDeferred(protectClipboard bool) (read func(context.Context) (PassiveSelection, error), check func(context.Context) error) {
+	return preparePassiveDeferred(protectClipboard)
+}

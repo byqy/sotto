@@ -154,6 +154,17 @@ func readMacSelection(ctx context.Context, check func(context.Context) error, pe
 	return copy(ctx)
 }
 
+// preparePassiveDeferred keeps the macOS behavior unchanged: the native AX
+// read and its guarded copy fallback both run during read. The text is already
+// available when returned, so no click-time Fallback is needed here.
+func preparePassiveDeferred(protectClipboard bool) (func(context.Context) (PassiveSelection, error), func(context.Context) error) {
+	read, check := prepare("", passiveSelection, protectClipboard)
+	return func(ctx context.Context) (PassiveSelection, error) {
+		sel, err := read(ctx)
+		return PassiveSelection{Selection: sel}, err
+	}, check
+}
+
 func grab(ctx context.Context) (Selection, error) { return Prepare("", false)(ctx) }
 func grabUIA(ctx context.Context) (Selection, error) {
 	s := prepareMacSource()

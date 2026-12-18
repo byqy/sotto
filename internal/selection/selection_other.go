@@ -32,6 +32,11 @@ func prepare(_ string, _ selectionTrigger, _ bool) (func(context.Context) (Selec
 	return grab, func(context.Context) error { return ErrUnsupported }
 }
 
+func preparePassiveDeferred(_ bool) (func(context.Context) (PassiveSelection, error), func(context.Context) error) {
+	return func(context.Context) (PassiveSelection, error) { return PassiveSelection{}, ErrUnsupported },
+		func(context.Context) error { return ErrUnsupported }
+}
+
 func SelectionPointerScreenPoint(point mygo.Point) mygo.Point { return point }
 
 func WatchSelectionPointer(func(SelectionPointer)) (func(), error) { return nil, ErrUnsupported }
