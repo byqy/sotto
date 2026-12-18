@@ -304,7 +304,7 @@ func (v *View) renderBackupForm(c *ui.Context, p settingsPalette) {
 
 func (f *backupForm) renderPassword(c *ui.Context, p settingsPalette, unlock bool) (valid, submitted bool) {
 	if !unlock {
-		settingsDescription(c, "备份包含服务凭证，恢复时需要输入此密码", p.muted)
+		settingsDescription(c, "请设置密码以加密整份备份，恢复时需输入此密码", p.muted)
 	}
 	password := settingsTextInput(c.Key("password"), &f.password).Label("备份密码").Placeholder("备份密码").Password().FillWidth().AutoFocus()
 	if unlock {
@@ -315,7 +315,7 @@ func (f *backupForm) renderPassword(c *ui.Context, p settingsPalette, unlock boo
 		settingsDescription(c, "两次输入的密码不一致", p.warning)
 		return false, false
 	}
-	settingsDescription(c, fmt.Sprintf("密码至少 %d 个字符，忘记密码后无法找回", config.BackupPasswordMin), p.muted)
+	settingsDescription(c, fmt.Sprintf("密码至少 %d 个字符，忘记密码将无法恢复此备份", config.BackupPasswordMin), p.muted)
 	valid = f.password == f.repeat && config.ValidBackupPassword(f.password)
 	return valid, password.Submitted() || repeat.Submitted()
 }
@@ -416,16 +416,16 @@ func (f *backupForm) renderSections(c *ui.Context, p settingsPalette) {
 			settingsDescription(c, "恢复时需要输入此密码", p.muted)
 		} else {
 			if available {
-				settingsDescription(c, "缺少必需凭证的服务不会覆盖本机已配置的服务", p.muted)
+				settingsDescription(c, "恢复时，若备份缺少必要凭证，将保留该服务在本机的完整配置", p.muted)
 			}
-			settingsDescription(c, "备份未加密，分享前请检查服务地址和提示词", p.muted)
+			settingsDescription(c, "备份不会加密，分享前请检查是否含有敏感信息", p.muted)
 		}
 		return
 	}
 	if sel.Sections.Has(config.BackupServices) || (sel.Sections.Has(config.BackupOCR) && f.data.HasOCRServices()) {
-		settingsDescription(c, "服务将自动合并，优先保留配置完整的服务，冲突时由你确认是否覆盖", p.muted)
+		settingsDescription(c, "同一服务优先采用完整配置，冲突时由你决定是否覆盖本机配置", p.muted)
 		if available {
-			settingsDescription(c, "服务配置和凭证将一起导入", p.muted)
+			settingsDescription(c, "备份中的凭证会随对应服务一起导入", p.muted)
 		}
 	}
 	if sel.Sections.Has(config.BackupServices) && f.translationHosts != "" {
@@ -438,10 +438,10 @@ func (f *backupForm) renderSections(c *ui.Context, p settingsPalette) {
 			if service.Provider == config.OCROpenAI {
 				target, _ = ocrServiceHint(service)
 			}
-			settingsDescription(c, "凭证齐全时将恢复使用「"+target+"」，后续框选的图片会发送给该服务", p.warning)
+			settingsDescription(c, "若恢复后使用「"+target+"」，截图识字和截图翻译会将图片发送给该服务", p.warning)
 		}
 	}
-	settingsDescription(c, "恢复前会在本机加密备份当前设置和服务凭证", p.muted)
+	settingsDescription(c, "恢复前会在本机加密备份当前设置和服务凭证，自动备份只保留最近一份", p.muted)
 }
 
 func (v *View) submitBackup(f *backupForm, unlock bool) {

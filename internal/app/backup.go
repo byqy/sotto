@@ -220,7 +220,7 @@ func backupConflictPrompt(local, incoming config.Settings, ids []string) string 
 	for _, id := range ids {
 		details = append(details, backupConflictAccount(local, incoming, id))
 	}
-	return strings.Join(details, "\n") + "\n\n覆盖会同时替换服务配置和凭证，可通过「还原自动备份」回到恢复前的状态"
+	return strings.Join(details, "\n") + "\n\n你的选择适用于以上所有服务。覆盖会替换本机配置和凭证，备份中缺少的对应凭证将从本机清除。\n\n可用「还原自动备份」撤销本次恢复"
 }
 
 func backupConflictAccount(local, incoming config.Settings, id string) string {
