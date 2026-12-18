@@ -417,6 +417,47 @@ func TestBackupRestoreUnaffectedPage(t *testing.T) {
 	}
 }
 
+func TestRestoreRefreshesActiveOCRCredentials(t *testing.T) {
+	// Restoring after the OCR page had checked credentials left online
+	// engines unavailable until the user switched tabs.
+	file := testBackupFile(t, config.BackupOCR)
+	cfg := config.Default()
+	service := config.NewOCRService(config.OCRBaidu)
+	cfg.OCR.Services = []config.OCRService{service}
+	restored := false
+	v := NewView(TabOCR, cfg, Actions{
+		OCRCredentialIssues: func() map[string]string {
+			if !restored {
+				return map[string]string{service.ID: "待配置，缺少服务凭证"}
+			}
+			return map[string]string{}
+		},
+		OpenBackup: func(context.Context) (*config.BackupFile, error) { return file, nil },
+		RestoreBackup: func(_ context.Context, _ config.BackupData, sel config.BackupSelection) (string, error) {
+			restored = sel.Sections.Has(config.BackupOCR)
+			return "已恢复设置", nil
+		},
+	})
+	t.Cleanup(v.Dispose)
+	drainSettingsTasks(v)
+	tt := ui.NewTester(v.Render, 880, 660)
+	tt.Frame()
+	if _, ok := tt.Find("使用 百度 OCR"); ok {
+		t.Fatal("online OCR selectable without credentials")
+	}
+	v.openBackup()
+	drainSettingsTasks(v)
+	tt.Frame()
+	settingsClick(t, tt, "恢复设置")
+	// Drain both the restore and the credential check it queues.
+	drainSettingsTasks(v)
+	drainSettingsTasks(v)
+	tt.Frame()
+	if _, ok := tt.Find("使用 百度 OCR"); !ok {
+		t.Fatal("online OCR still unavailable after restoring credentials")
+	}
+}
+
 func TestRestoreRefreshesActiveServiceCredentials(t *testing.T) {
 	// A restore finishing while the Services page was open cleared the
 	// credential cache without reading it again, hiding keyed services.

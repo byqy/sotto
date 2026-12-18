@@ -117,6 +117,9 @@ func (v *View) runBackupLocked(job func(context.Context) (*backupForm, string, e
 		}
 		if refresh && restoring.Sections.Has(config.BackupOCR) {
 			v.ocrIssues = nil
+			if v.activeTab == TabOCR {
+				v.refreshOCRCredentialsLocked()
+			}
 		}
 		if refresh && restoring.Sections.Has(config.BackupServices) {
 			v.credentialsLoaded = false
