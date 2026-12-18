@@ -26,7 +26,9 @@ import (
 	"sotto/internal/usermessage"
 )
 
-const previousSettingsBackup = "settings-before-restore.undo"
+// Keep the legacy name so an upgrade replaces the old settings-only snapshot
+// on the next restore instead of leaving it beside the new encrypted one.
+const previousSettingsBackup = "settings-before-restore.sotto-backup"
 const undoKeyName = "settings-undo-key"
 
 var backupFileFilters = []mygo.FileFilter{{Name: "Sotto 设置备份", Extensions: []string{config.BackupExtension}}}
@@ -351,8 +353,11 @@ func (a *application) commitSettingsBackup(ctx context.Context, data config.Back
 	}
 	a.publishRestoredSettings(cfg)
 	msg := "已恢复设置"
-	if merge.added+merge.replaced+merge.kept > 0 {
-		msg += fmt.Sprintf("，新增 %d 个服务，覆盖 %d 个，保留 %d 个", merge.added, merge.replaced, merge.kept)
+	if merge.added > 0 {
+		msg += fmt.Sprintf("，新增 %d 个服务", merge.added)
+	}
+	if merge.replaced > 0 {
+		msg += fmt.Sprintf("，覆盖 %d 个服务", merge.replaced)
 	}
 	if len(merge.pending) > 0 {
 		msg += "，待配置：" + strings.Join(merge.pending, "、")
@@ -372,18 +377,19 @@ func (a *application) undoKey(create bool) ([]byte, error) {
 	if err := stored.Err(); err != nil {
 		return nil, usermessage.Explain(err, "无法读取自动备份密钥")
 	}
-	encoded := stored.Get(undoKeyName)
-	if encoded == "" && create {
-		key := make([]byte, 32)
-		rand.Read(key)
-		if err := a.keys.Set(undoKeyName, base64.StdEncoding.EncodeToString(key)); err != nil {
-			return nil, usermessage.Explain(err, "无法保存自动备份密钥，已取消恢复")
-		}
+	key, err := base64.StdEncoding.DecodeString(stored.Get(undoKeyName))
+	if err == nil && len(key) == 32 {
 		return key, nil
 	}
-	key, err := base64.StdEncoding.DecodeString(encoded)
-	if err != nil || len(key) != 32 {
+	if !create {
 		return nil, usermessage.New("本机自动备份密钥不可用")
+	}
+	// A malformed local key cannot decrypt any snapshot. Replace it while
+	// creating a new one so restores are not blocked permanently.
+	key = make([]byte, 32)
+	rand.Read(key)
+	if err := a.keys.Set(undoKeyName, base64.StdEncoding.EncodeToString(key)); err != nil {
+		return nil, usermessage.Explain(err, "无法保存自动备份密钥，已取消恢复")
 	}
 	return key, nil
 }

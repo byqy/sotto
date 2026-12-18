@@ -13,13 +13,13 @@ import (
 
 // A restore decision always covers the service and all its credential fields.
 type serviceMerge struct {
-	local                 keys.Snapshot
-	incoming              map[string]string
-	confirmed             *serviceConflicts
-	writes                map[string]string
-	conflicts             []string
-	pending               []string
-	added, replaced, kept int
+	local           keys.Snapshot
+	incoming        map[string]string
+	confirmed       *serviceConflicts
+	writes          map[string]string
+	conflicts       []string
+	pending         []string
+	added, replaced int
 }
 
 func (m *serviceMerge) get(name string) string { return m.incoming[name] }
@@ -34,7 +34,6 @@ func (m *serviceMerge) take(id string, names []string, exists, same, localComple
 	case same:
 		return true
 	case localComplete && !incomingComplete:
-		m.kept++
 		return false
 	case localComplete == incomingComplete:
 		if m.confirmed == nil {
@@ -42,7 +41,6 @@ func (m *serviceMerge) take(id string, names []string, exists, same, localComple
 			return false
 		}
 		if !m.confirmed.replace {
-			m.kept++
 			return false
 		}
 	}
@@ -99,7 +97,6 @@ func (m *serviceMerge) translations(local, incoming config.Settings) config.Serv
 	}
 	for _, s := range local.Services {
 		if incoming.Services.Find(s.ID) == nil {
-			m.kept++
 			result = append(result, s)
 		}
 	}
@@ -126,7 +123,6 @@ func (m *serviceMerge) ocr(local, incoming config.OCRSettings, selected bool) co
 	}
 	for _, s := range local.Services {
 		if _, ok := incoming.Find(s.ID); !ok {
-			m.kept++
 			result.Services = append(result.Services, s)
 		}
 	}

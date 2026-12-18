@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/egoist/mygo/ui"
@@ -413,5 +414,50 @@ func TestBackupRestoreUnaffectedPage(t *testing.T) {
 	drainSettingsTasks(v)
 	if restored != config.BackupPreferences {
 		t.Fatalf("unexpected restore scope %v", restored)
+	}
+}
+
+func TestRestoreRefreshesActiveServiceCredentials(t *testing.T) {
+	// A restore finishing while the Services page was open cleared the
+	// credential cache without reading it again, hiding keyed services.
+	file := testBackupFile(t, config.BackupPreferences|config.BackupServices)
+	started, release := make(chan struct{}), make(chan struct{})
+	reads := 0
+	v := NewView(TabServices, config.Default(), Actions{
+		Credentials: func(string) (CredentialStatus, error) {
+			reads++
+			return CredentialStatus{Configured: []string{"deepl"}}, nil
+		},
+		OpenBackup: func(context.Context) (*config.BackupFile, error) { return file, nil },
+		RestoreBackup: func(context.Context, config.BackupData, config.BackupSelection) (string, error) {
+			close(started)
+			<-release
+			return "已恢复设置", nil
+		},
+		ExportBackup: func(context.Context, config.BackupSelection, string) (string, error) {
+			return "", nil
+		},
+	})
+	t.Cleanup(v.Dispose)
+	drainSettingsTasks(v)
+	v.openBackup()
+	drainSettingsTasks(v)
+	v.mu.Lock()
+	form := v.backupForm
+	v.mu.Unlock()
+	if form == nil {
+		t.Fatal("backup form did not open")
+	}
+	v.submitBackup(form, false)
+	<-started
+	close(release)
+	// The restore task queues the refresh itself, so drain it as well.
+	drainSettingsTasks(v)
+	drainSettingsTasks(v)
+	v.mu.Lock()
+	loaded, configured := v.credentialsLoaded, slices.Clone(v.credentials.Configured)
+	v.mu.Unlock()
+	if reads != 2 || !loaded || !slices.Equal(configured, []string{"deepl"}) {
+		t.Fatalf("credentials were not refreshed: reads=%d loaded=%v configured=%v", reads, loaded, configured)
 	}
 }

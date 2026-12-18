@@ -688,7 +688,8 @@ func (s Service) OpenAIEndpoint() (*url.URL, error) {
 	return u, nil
 }
 
-// OpenAIChatEndpoint is also used to check key ownership during restore.
+// OpenAIChatEndpoint resolves the final chat request URL; restore compares
+// it to describe endpoint changes in conflict prompts.
 func (s Service) OpenAIChatEndpoint() (*url.URL, error) {
 	endpoint, err := s.OpenAIEndpoint()
 	if err != nil {

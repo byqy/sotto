@@ -471,8 +471,15 @@ func (v *View) writeOCR(editor *ocrEditor, remove bool) {
 		if err == nil {
 			// A successful save has already checked this account's credentials.
 			// Publish a new map because the current frame may still read the old one.
-			v.ocrIssues = maps.Clone(v.ocrIssues)
-			delete(v.ocrIssues, edit.Service.ID)
+			if v.ocrIssues == nil {
+				// The first check had not returned yet; reread every account
+				// instead of leaving the page in its loading state.
+				v.refreshOCRCredentialsLocked()
+			} else {
+				issues := maps.Clone(v.ocrIssues)
+				delete(issues, edit.Service.ID)
+				v.ocrIssues = issues
+			}
 			v.closeOCREditorLocked()
 		} else {
 			editor.result = usermessage.Format(action, err)

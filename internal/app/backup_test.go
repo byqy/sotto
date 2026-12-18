@@ -1,10 +1,12 @@
 package app
 
 import (
+	"encoding/base64"
 	"encoding/json/v2"
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -878,6 +880,76 @@ func TestBackupCredentialOnlyUndo(t *testing.T) {
 	}
 }
 
+func TestBackupCorruptUndoKeyIsReplaced(t *testing.T) {
+	// A malformed device key used to block every restore permanently; only
+	// creating a new snapshot may replace it.
+	a, store := ocrApp(t)
+	a.cfg.Services.Find("deepl").HasAccount = true
+	store.values[keys.DeeplKey] = "original"
+	data := fullBackup(a.cfg.Clone(), map[string]string{keys.DeeplKey: "replacement"})
+	if _, err := restoreWithChoice(t, a, data, config.BackupServices, true); err != nil {
+		t.Fatal(err)
+	}
+	store.values[undoKeyName] = "not-a-valid-key"
+	if file, err := a.previousBackup(t.Context()); err == nil || file != nil {
+		t.Fatal("offered a snapshot with a corrupt device key")
+	}
+	if _, err := a.undoKey(false); err == nil || store.values[undoKeyName] != "not-a-valid-key" {
+		t.Fatal("reading a snapshot replaced the corrupt key")
+	}
+	second := fullBackup(a.cfg.Clone(), map[string]string{keys.DeeplKey: "second"})
+	if _, err := restoreWithChoice(t, a, second, config.BackupServices, true); err != nil {
+		t.Fatalf("restore stayed blocked by the corrupt key: %v", err)
+	}
+	key, err := base64.StdEncoding.DecodeString(store.values[undoKeyName])
+	if err != nil || len(key) != 32 || store.values[keys.DeeplKey] != "second" {
+		t.Fatalf("corrupt key was not replaced: %q", store.values[undoKeyName])
+	}
+	file, err := a.previousBackup(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.undoSettingsBackup(t.Context(), file); err != nil || store.values[keys.DeeplKey] != "replacement" {
+		t.Fatalf("undo with the replaced key failed: %v", err)
+	}
+}
+
+func TestRestoreOverwritesLegacyAutomaticBackup(t *testing.T) {
+	// Upgrading left the old settings-only snapshot in place. Reusing its name
+	// lets the next restore replace it instead of keeping an unreadable file.
+	a, _ := ocrApp(t)
+	path := filepath.Join(filepath.Dir(a.cfgPath), "settings-before-restore.sotto-backup")
+	legacy := config.Default()
+	legacy.Translation.TargetLanguage = "fr"
+	settings, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := `{"format":"sotto-settings","version":1,"platform":"` + runtime.GOOS + `","settings":` + string(settings) + `}`
+	if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if file, err := a.previousBackup(t.Context()); err == nil || file != nil {
+		t.Fatal("offered a legacy settings-only snapshot as an encrypted undo")
+	}
+	before := a.cfg.Translation.TargetLanguage
+	next := a.cfg.Clone()
+	next.Translation.TargetLanguage = "ja"
+	if _, err := restoreWithChoice(t, a, fullBackup(next, nil), config.BackupPreferences, false); err != nil {
+		t.Fatal(err)
+	}
+	file, err := config.OpenUndo(path)
+	if err != nil {
+		t.Fatalf("legacy snapshot was not replaced: %v", err)
+	}
+	if _, err := config.OpenBackup(path); err == nil {
+		t.Fatal("automatic snapshot opened as a portable backup")
+	}
+	if _, err := a.undoSettingsBackup(t.Context(), file); err != nil || a.settings().Translation.TargetLanguage != before {
+		t.Fatalf("snapshot did not restore the pre-import state: %v", err)
+	}
+}
+
 func TestBackupUndoFailsClosed(t *testing.T) {
 	// A stale confirmation or a failed second key write must leave the entire
 	// imported account and its undo point intact for a later retry.
@@ -935,7 +1007,7 @@ func TestRestoreOnlyDeclaredServices(t *testing.T) {
 	for _, version := range []string{"1", "2"} {
 		t.Run("v"+version, func(t *testing.T) {
 			a, _ := ocrApp(t)
-			a.cfg.Services = a.cfg.Services.WithEnabled("youdaoweb", "index-translate").Reorder("youdaoweb", "index-translate")
+			a.cfg.Services = a.cfg.Services.WithEnabled("youdaoweb").Reorder("youdaoweb", "index-translate")
 			before := a.cfg.Services.Clone()
 			for _, list := range []string{"[]", `[{"id":"google","provider":"google","enabled":true}]`} {
 				path := filepath.Join(t.TempDir(), "sparse.sotto-backup")
@@ -951,16 +1023,23 @@ func TestRestoreOnlyDeclaredServices(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if _, err := a.restoreSettingsBackup(t.Context(), data, config.BackupSelection{Sections: config.BackupServices}); err != nil {
+				msg, err := a.restoreSettingsBackup(t.Context(), data, config.BackupSelection{Sections: config.BackupServices})
+				if err != nil {
 					t.Fatal(err)
 				}
 				want := before.Clone()
+				wantMsg := "本机设置未变"
 				if list != "[]" {
 					want = want.Reorder("google")
 					want.Find("google").Enabled = true
+					wantMsg = "已恢复设置"
 				}
 				if !slices.Equal(a.settings().Services, want) {
 					t.Fatalf("importing %s changed unrelated services", list)
+				}
+				// Local-only services should not appear in the change summary.
+				if msg != wantMsg {
+					t.Fatalf("importing %s reported %q, want %q", list, msg, wantMsg)
 				}
 			}
 		})

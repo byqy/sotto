@@ -111,6 +111,7 @@ func (v *View) runBackupLocked(job func(context.Context) (*backupForm, string, e
 		v.backupForm = form
 		// A failed rollback may also change credentials and the undo snapshot.
 		refresh := restoring.Sections != 0 && (err != nil || message != "")
+		refreshServices := false
 		if refresh && err == nil && restoring.Sections.Has(config.BackupPreferences) && !restoring.KeepHotkeys {
 			clear(v.hotkeyConflicts)
 		}
@@ -123,6 +124,9 @@ func (v *View) runBackupLocked(job func(context.Context) (*backupForm, string, e
 			clear(v.credentialErrors)
 			v.resetServiceProbesLocked()
 			v.resetUsageLocked()
+			// The dialog lives on the General page, but a restore can finish
+			// after the user returns to the Services page.
+			refreshServices = v.activeTab == TabServices
 		}
 		if err != nil {
 			v.pendingToast = usermessage.Format(errorSummary, err)
@@ -130,6 +134,9 @@ func (v *View) runBackupLocked(job func(context.Context) (*backupForm, string, e
 			v.pendingToast = message
 		}
 		v.mu.Unlock()
+		if refreshServices {
+			v.RefreshCredentialsAsync()
+		}
 		if refresh {
 			v.RefreshPreviousBackup()
 		}

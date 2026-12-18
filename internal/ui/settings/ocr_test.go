@@ -518,3 +518,40 @@ func TestOCRRefreshPreservesSelection(t *testing.T) {
 		t.Fatal("refresh either hid a cached selection or ignored the updated credential status")
 	}
 }
+
+func TestOCRSaveRereadsPendingCredentialCheck(t *testing.T) {
+	// A save finishing while the first credential check was pending used to
+	// leave the page showing "正在检查凭证…" until the user changed tabs.
+	cfg := config.Default()
+	cloud := config.NewOCRService(config.OCRBaidu)
+	cfg.OCR.Services = []config.OCRService{cloud}
+	calls := 0
+	v := NewView(TabOCR, cfg, Actions{
+		GetSettings: func() config.Settings { return cfg },
+		OCRCredentialIssues: func() map[string]string {
+			calls++
+			return map[string]string{}
+		},
+		SaveOCR: func(OCREdit) error { return nil },
+	})
+	defer v.Dispose()
+	drainSettingsTasks(v)
+	// Simulate a reset (for example after a restore) while a check is pending.
+	v.mu.Lock()
+	v.ocrIssues = nil
+	v.mu.Unlock()
+	v.editOCR(cloud)
+	v.mu.Lock()
+	editor := v.ocrEditor
+	v.mu.Unlock()
+	v.writeOCR(editor, false)
+	// The save queues another credential check after its own task.
+	drainSettingsTasks(v)
+	drainSettingsTasks(v)
+	v.mu.Lock()
+	issues := v.ocrIssues
+	v.mu.Unlock()
+	if issues == nil || calls != 2 {
+		t.Fatalf("pending credential check was not restarted: calls=%d issues=%v", calls, issues)
+	}
+}
