@@ -153,7 +153,7 @@ func TestSettingsBackupRetriesOnlyUnlockErrors(t *testing.T) {
 	}
 	// A failed credential rollback can leave the first usable undo snapshot.
 	settingsClick(t, tt, "取消")
-	settingsScrollClick(t, tt, "撤销上次恢复", width, height)
+	settingsScrollClick(t, tt, "还原自动备份", width, height)
 }
 
 func TestRestorePreviousSettings(t *testing.T) {
@@ -167,7 +167,7 @@ func TestRestorePreviousSettings(t *testing.T) {
 		OpenBackup: func(context.Context) (*config.BackupFile, error) { t.Error("opened file picker"); return nil, nil },
 		UndoBackup: func(_ context.Context, snapshot *config.BackupFile) (string, error) {
 			restored = snapshot == file
-			return "已撤销", nil
+			return "已还原", nil
 		},
 		PreviousBackup: func(context.Context) (*config.BackupFile, error) { return file, nil },
 		RestoreBackup: func(_ context.Context, got config.BackupData, selection config.BackupSelection) (string, error) {
@@ -180,7 +180,7 @@ func TestRestorePreviousSettings(t *testing.T) {
 	drainSettingsTasks(v)
 	const width, height = 820, 560
 	tt := ui.NewTester(v.Render, width, height)
-	settingsScrollClick(t, tt, "撤销上次恢复", width, height)
+	settingsScrollClick(t, tt, "还原自动备份", width, height)
 	drainSettingsTasks(v)
 	tt.Frame()
 	backupPreview(t, tt, "previous")
@@ -188,10 +188,10 @@ func TestRestorePreviousSettings(t *testing.T) {
 	if restored {
 		t.Fatal("cancelled undo changed settings")
 	}
-	settingsScrollClick(t, tt, "撤销上次恢复", width, height)
+	settingsScrollClick(t, tt, "还原自动备份", width, height)
 	drainSettingsTasks(v)
 	tt.Frame()
-	settingsClick(t, tt, "确认撤销")
+	settingsClick(t, tt, "确认还原")
 	drainSettingsTasks(v)
 	tt.Frame()
 	if !restored {

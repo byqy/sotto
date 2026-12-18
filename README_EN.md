@@ -109,7 +109,7 @@ Backups exclude credentials by default. If you select **Include service credenti
 
 Restore applies the selected preferences and merges services by ID, favoring complete accounts. If services conflict, choose whether to keep local services or replace their settings and credentials together.
 
-Sotto saves an encrypted copy of your previous settings and credentials on this device. Select **Undo Last Restore** to recover them.
+Sotto keeps one encrypted snapshot on this device from before the latest restore. **Restore Automatic Backup** restores preferences, translation and OCR services, and their credentials together, overwriting later changes.
 
 ## Download & Installation
 

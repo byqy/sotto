@@ -132,17 +132,32 @@ func (a *application) openSettingsBackup(ctx context.Context) (*config.BackupFil
 }
 
 func (a *application) previousBackup(ctx context.Context) (*config.BackupFile, error) {
+	// Only expose authenticated snapshots. Keep decrypted credentials out of the view.
+	file, _, err := a.loadPreviousBackup(ctx)
+	return file, err
+}
+
+func (a *application) loadPreviousBackup(ctx context.Context) (*config.BackupFile, config.BackupData, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, config.BackupData{}, err
 	}
 	if a.cfgPath == "" {
-		return nil, errSettingsReadOnly
+		return nil, config.BackupData{}, errSettingsReadOnly
 	}
 	file, err := config.OpenUndo(filepath.Join(filepath.Dir(a.cfgPath), previousSettingsBackup))
 	if err != nil {
-		return nil, usermessage.Explain(err, "无法读取自动备份，请重新打开设置或选择其他备份")
+		return nil, config.BackupData{}, usermessage.Explain(err, "无法读取自动备份，请重新打开设置或选择其他备份")
 	}
-	return file, nil
+	key, err := a.undoKey(false)
+	if err != nil {
+		return nil, config.BackupData{}, err
+	}
+	defer clear(key)
+	data, err := file.DecodeUndo(key)
+	if err != nil {
+		return nil, config.BackupData{}, usermessage.Explain(err, "无法解密本机自动备份")
+	}
+	return file, data, nil
 }
 
 type serviceConflicts struct {
@@ -203,7 +218,7 @@ func backupConflictPrompt(local, incoming config.Settings, ids []string) string 
 	for _, id := range ids {
 		details = append(details, backupConflictAccount(local, incoming, id))
 	}
-	return strings.Join(details, "\n") + "\n\n覆盖会同时替换服务配置和凭证，可通过「撤销上次恢复」还原"
+	return strings.Join(details, "\n") + "\n\n覆盖会同时替换服务配置和凭证，可通过「还原自动备份」回到恢复前的状态"
 }
 
 func backupConflictAccount(local, incoming config.Settings, id string) string {
@@ -324,7 +339,7 @@ func (a *application) commitSettingsBackup(ctx context.Context, data config.Back
 		}
 		// A partial rollback may leave the only copy of a replaced key in this snapshot.
 		if errors.Is(err, errCredentialRollback) {
-			return usermessage.Explain(err, "部分凭证未能还原，已保留本次自动备份，请在系统凭证库可用后撤销上次恢复")
+			return usermessage.Explain(err, "部分凭证未能还原，已保留本次自动备份，请在系统凭证库可用后还原自动备份")
 		}
 		if rollbackErr := revert(); rollbackErr != nil {
 			return fmt.Errorf("%w (restore prior undo: %w)", err, rollbackErr)
@@ -376,47 +391,46 @@ func (a *application) undoKey(create bool) ([]byte, error) {
 func (a *application) undoSettingsBackup(ctx context.Context, preview *config.BackupFile) (string, error) {
 	a.configWriteMu.Lock()
 	defer a.configWriteMu.Unlock()
-	file, err := a.previousBackup(ctx)
+	file, data, err := a.loadPreviousBackup(ctx)
 	if err != nil {
 		return "", err
 	}
 	if preview == nil || !bytes.Equal(file.Ciphertext, preview.Ciphertext) {
 		return "", usermessage.New("自动备份已更改，请重新确认")
 	}
-	key, err := a.undoKey(false)
-	if err != nil {
-		return "", err
-	}
-	defer clear(key)
-	data, err := file.DecodeUndo(key)
-	if err != nil {
-		return "", usermessage.Explain(err, "无法解密本机自动备份")
-	}
 	previous := a.settings()
 	cfg, err := data.Apply(previous, config.BackupAll)
 	if err != nil {
 		return "", err
 	}
-	// Empty values in this authenticated snapshot remove only keys belonging
-	// to the restore, never arbitrary keys supplied by a portable backup.
-	current := a.keys.Snapshot(slices.Sorted(maps.Keys(data.Credentials)))
+	// Remove credentials of services added after the snapshot. An explicit
+	// snapshot entry takes precedence, including a previously detached key.
+	writes := make(map[string]string, len(data.Credentials))
+	retained := keys.BackupKeysFor(cfg, config.BackupAll)
+	for name := range keys.BackupKeysFor(previous, config.BackupAll) {
+		if _, ok := retained[name]; !ok {
+			writes[name] = ""
+		}
+	}
+	maps.Copy(writes, data.Credentials)
+	current := a.keys.Snapshot(slices.Sorted(maps.Keys(writes)))
 	if err := current.Err(); err != nil {
-		return "", usermessage.Explain(err, "无法读取服务凭证，已取消撤销")
+		return "", usermessage.Explain(err, "无法读取服务凭证，已取消还原")
 	}
 	err = a.commitBackupHotkeys(&cfg, previous.Hotkeys, func() error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		return a.writeCredentials(current, data.Credentials, func() error { return a.persistSettings(cfg) })
+		return a.writeCredentials(current, writes, func() error { return a.persistSettings(cfg) })
 	})
 	if err != nil {
 		return "", err
 	}
 	a.publishRestoredSettings(cfg)
 	if err := os.Remove(filepath.Join(filepath.Dir(a.cfgPath), previousSettingsBackup)); err != nil {
-		return "已撤销上次恢复，未能删除自动备份", nil
+		return "已还原设置，但未能删除自动备份", nil
 	}
-	return "已撤销上次恢复", nil
+	return "已还原自动备份", nil
 }
 
 func endpointChanged(previous config.ServiceSettings, next config.Service) bool {

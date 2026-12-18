@@ -46,7 +46,7 @@ func (v *View) RefreshPreviousBackup() {
 		file, err := read(context.Background())
 		label := ""
 		if err == nil && file != nil {
-			label = "本机加密 · 包含服务凭证"
+			label = "本机加密"
 			if !file.CreatedAt.IsZero() {
 				label = file.CreatedAt.Local().Format("2006-01-02 15:04") + " · " + label
 			}
@@ -84,7 +84,7 @@ func (v *View) renderBackupSettings(c *ui.Context, p settingsPalette) {
 		})
 		if previous != "" && v.actions.UndoBackup != nil {
 			renderSettingRow(c, p, "恢复前的自动备份", previous, false, func() {
-				p.button(c.Key("previous"), "撤销上次恢复", false, func() { v.openBackupWith(v.actions.PreviousBackup, true) })
+				p.button(c.Key("previous"), "还原自动备份", false, func() { v.openBackupWith(v.actions.PreviousBackup, true) })
 			})
 		}
 	})
@@ -237,7 +237,7 @@ func (v *View) renderBackupForm(c *ui.Context, p settingsPalette) {
 	configurePassword := !restore && !showPassword && f.selection.Credentials
 	title, action := "备份设置", "保存备份"
 	if f.undo {
-		title, action = "撤销上次恢复", "确认撤销"
+		title, action = "还原自动备份", "确认还原"
 	} else if unlock {
 		title, action = "解锁备份", "继续"
 	} else if restore {
@@ -260,8 +260,8 @@ func (v *View) renderBackupForm(c *ui.Context, p settingsPalette) {
 		ui.Scroll(c.Key("backup-scroll")).FillWidth().MaxHeight(maxH - 132).Children(func() {
 			ui.Column(c).FillWidth().Gap(9).Children(func() {
 				if f.undo {
-					settingsDescription(c, "将还原 "+f.file.CreatedAt.Local().Format("2006-01-02 15:04")+" 的设置、服务列表和凭证", p.muted)
-					settingsDescription(c, "上次恢复后所做的修改也会被覆盖", p.warning)
+					settingsDescription(c, "将还原 "+f.file.CreatedAt.Local().Format("2006-01-02 15:04")+" 的应用偏好、翻译服务、文字识别设置及相关凭证", p.muted)
+					settingsDescription(c, "此后新增的服务及凭证将被删除，其他更改也会被覆盖，此操作无法撤销", p.warning)
 					valid = true
 				} else if showPassword {
 					valid, submitted = f.renderPassword(c, p, unlock)
@@ -459,7 +459,7 @@ func (v *View) submitBackup(f *backupForm, unlock bool) {
 		restoring.KeepHotkeys = !f.undo && (selection.KeepHotkeys || !f.data.HasHotkeys())
 		failure = "无法恢复设置"
 		if f.undo {
-			failure = "无法撤销恢复"
+			failure = "无法还原自动备份"
 		}
 	}
 	v.runBackupLocked(func(ctx context.Context) (*backupForm, string, error) {

@@ -861,6 +861,14 @@ func TestBackupCredentialOnlyUndo(t *testing.T) {
 	}
 	key := store.values[undoKeyName]
 	delete(store.values, undoKeyName)
+	if file, err := a.previousBackup(t.Context()); err == nil || file != nil {
+		t.Fatal("offered an unreadable snapshot after losing the key")
+	}
+	store.values[undoKeyName] = strings.Repeat("A", 43) + "="
+	if file, err := a.previousBackup(t.Context()); err == nil || file != nil {
+		t.Fatal("offered an unauthenticated snapshot with a different key")
+	}
+	delete(store.values, undoKeyName)
 	if _, err := a.undoSettingsBackup(t.Context(), f); err == nil || store.values[undoKeyName] != "" || store.values[keys.DeeplKey] != "replacement" {
 		t.Fatal("lost key changed state")
 	}
@@ -988,5 +996,52 @@ func TestRestoreRetainsUndoOnRollbackFailure(t *testing.T) {
 	}
 	if _, err := a.undoSettingsBackup(t.Context(), f); err != nil || store.values[keys.AzureKey] != "old" || store.values[keys.AzureRegion] != "original" {
 		t.Fatal("lost the pre-restore credentials", err)
+	}
+}
+
+func TestRestoreSnapshotRemovesLaterCredentials(t *testing.T) {
+	// Services added after a preferences import were removed without their keys.
+	a, store := ocrApp(t)
+	before := a.cfg.Clone()
+	next := before.Clone()
+	next.Translation.TargetLanguage = "ja"
+	store.values[keys.DeeplKey] = "original"
+	if _, err := restoreWithChoice(t, a, fullBackup(next, nil), config.BackupPreferences, false); err != nil {
+		t.Fatal(err)
+	}
+	file, err := a.previousBackup(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	service := config.NewOpenAICompatibleService(config.NewOpenAICompatibleID())
+	ocr := config.NewOCRService(config.OCRBaidu)
+	a.cfg.Services = append(a.cfg.Services, service)
+	a.cfg.OCR.Services = append(a.cfg.OCR.Services, ocr)
+	added := append(keys.ForOCR(ocr), keys.OpenAIKeyFor(service.ID))
+	for _, name := range added {
+		store.values[name] = "later"
+	}
+	store.values[keys.DeeplKey] = "updated"
+	store.values["unrelated"] = "keep"
+	store.fail = keys.OpenAIKeyFor(service.ID)
+	if _, err := a.undoSettingsBackup(t.Context(), file); err == nil || a.cfg.Services.Find(service.ID) == nil || store.values[keys.DeeplKey] != "updated" {
+		t.Fatal("failed cleanup did not roll back")
+	}
+	for _, name := range added {
+		if store.values[name] != "later" {
+			t.Fatal("failed cleanup lost a credential")
+		}
+	}
+	store.fail = ""
+	if _, err := a.undoSettingsBackup(t.Context(), file); err != nil {
+		t.Fatal(err)
+	}
+	if a.cfg.Services.Find(service.ID) != nil || len(a.cfg.OCR.Services) != 0 || a.cfg.Translation.TargetLanguage != before.Translation.TargetLanguage || store.values[keys.DeeplKey] != "original" || store.values["unrelated"] != "keep" {
+		t.Fatal("snapshot did not restore the original settings and credentials")
+	}
+	for _, name := range added {
+		if store.values[name] != "" {
+			t.Fatal("removed service left a credential")
+		}
 	}
 }
